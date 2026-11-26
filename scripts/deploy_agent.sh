@@ -7,6 +7,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 部署工具以非交互 shell 执行本脚本, PATH 只有 /usr/local/bin:/usr/bin 等。
+# uv 在 miniconda, node/npm/pm2 在 nvm, 两者都不在默认 PATH 里, 这里显式补上。
+for dependency_dir in /root/miniconda3/bin /root/.nvm/versions/node/*/bin; do
+    if [ -d "$dependency_dir" ]; then
+        PATH="$dependency_dir:$PATH"
+    fi
+done
+export PATH
+
+
 if [ ! -d ".venv" ]; then
     echo "[deploy] 未找到 .venv, 开始创建"
     uv sync --index https://pypi.tuna.tsinghua.edu.cn/simple

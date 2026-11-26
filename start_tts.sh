@@ -2,6 +2,15 @@
 # MOSS-TTS 生产启动脚本: 环境准备 + 模型本地化 + 按显存选配置, 服务本体交给 pm2 托管。
 # 自动检测 GPU 显存选择对应配置文件，也可手动覆盖: CONFIG=xxx bash start_tts.sh
 
+# 部署工具以非交互 shell 执行本脚本, PATH 只有 /usr/local/bin:/usr/bin 等。
+# uv 在 miniconda, node/npm/pm2 在 nvm, 两者都不在默认 PATH 里, 这里显式补上。
+for dependency_dir in /root/miniconda3/bin /root/.nvm/versions/node/*/bin; do
+    if [ -d "$dependency_dir" ]; then
+        PATH="$dependency_dir:$PATH"
+    fi
+done
+export PATH
+
 # --- 公共函数 ---
 log() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
