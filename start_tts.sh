@@ -11,10 +11,8 @@ mb() {
     awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1e6 }'
 }
 
-log "同步代码: git pull --rebase (GitHub 慢时会停在这一步)"
-git pull --rebase
-git switch my-deploy
-log "代码同步完成, 当前分支: $(git rev-parse --abbrev-ref HEAD)"
+# 代码版本由部署工具锁定, 这里不做 git 操作, 避免覆盖部署工具 checkout 的 commit。
+log "代码版本: $(git rev-parse --short HEAD)"
 
 # --- 环境准备 ---
 # 强制优先加载系统自带的（更新的）C++ 基础库
@@ -180,8 +178,16 @@ pm2 delete sglang-omni > /dev/null 2>&1 || true
 log "启动 pm2 进程: sglang-omni"
 pm2 start ecosystem.config.cjs --update-env || exit 1
 pm2 save
-log "pm2 已接管, 下面是日志 (Ctrl-C 只退出日志追踪, 服务继续运行)"
-pm2 logs sglang-omni
+log "pm2 已接管, 等待 GET /health 通过 (最多 540s)"
+for _ in $(seq 1 108); do
+    if curl -fsS http://127.0.0.1:8000/health > /dev/null 2>&1; then
+        log "服务已就绪: GET /health 通过"
+        exit 0
+    fi
+    sleep 5
+done
+log "服务在 540s 内未通过 GET /health, 退出码 1"
+exit 1
 
 # --- 常用运维命令 ---
 # pm2 status
