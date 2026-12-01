@@ -12,8 +12,8 @@ stages:
     gpu_memory_fraction: 0.60
     engine:
       # 准入上限取 1024：这一门不再做人为限制，真正的闸门是 KV 池（约 325k token）。
-      # cuda_graph_max_bs 必须显式钉住：它默认跟着 max_running_requests 走，
-      # 不钉就会去捕获 1024 档批大小，启动变慢且可能吃不下显存。
+      # cuda_graph_max_bs 必须 ≥ max_running_requests，否则启动期直接 ValueError。
+      # 两者同值，图捕获按默认阶梯铺到 1024。
       max_running_requests: 1024
-      cuda_graph_max_bs: 128
+      cuda_graph_max_bs: 1024
       max_prefill_tokens: 35000
