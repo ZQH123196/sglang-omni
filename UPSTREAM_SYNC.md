@@ -26,6 +26,9 @@ git log --oneline main..my-deploy   # 同步刚完成时恰好 1 条
 git status --short                  # 必须为空
 ```
 
+主仓 `trans_app` 的子模块指针必须指向 `my-deploy` 的最新提交。每次同步后，
+在主仓更新指针并单独提交一次。
+
 ## 流程
 
 ### 0. （可选）重放前压缩自有变更
