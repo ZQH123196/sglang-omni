@@ -70,3 +70,6 @@ target/
 # CPU installer lock/backup
 .pyproject.cpu.lock
 .pyproject.cpu.bak
+
+# 运行期标定缓存（speech_budget.py 写在 cwd 下的 .cache/）
+.cache/
