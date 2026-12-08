@@ -67,9 +67,11 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import DynamicGradMode, broadcast_pyobj
 from sglang_omni.models.moss_tts.speech_budget import (
+    calibrator,
     safety_factor,
     theoretical_peak_limit,
 )
+from sglang_omni.models.moss_tts import speech_oversell
 from typing_extensions import TypedDict
 
 from sglang_omni.admission import (
@@ -609,6 +611,11 @@ class OmniScheduler(Generic[RequestDataT]):
         # 暂缓日志去重:记录上次采样时的暂缓数与上次打印时间,稳定态不刷屏。
         self._speech_admit_last_held: int = 0
         self._speech_admit_last_log_ts: float = 0.0
+        # 超卖控制:到达时间区间 + 真实占用反馈。系数 1.0 = 全预留(不超卖)。
+        # 判据与算法见 speech_oversell 模块;此处只持有状态并接线。
+        self._speech_oversell = speech_oversell.OversellController()
+        self._speech_arrivals = speech_oversell.ArrivalWindow()
+        self._speech_oversell_last_settle_ts: float = 0.0
         self.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
         self.cur_batch = None
         self.last_batch = None
@@ -2344,10 +2351,64 @@ class OmniScheduler(Generic[RequestDataT]):
         在途承诺要遍历 running_batch.reqs 累加各请求的剩余输出帧,是这里唯一
         的 O(N) 部分;其余量都是计数器。由 :meth:`_speech_admit_budget` 按
         _SPEECH_ADMIT_SAMPLE_INTERVAL_S 节流调用。
+
+        在途承诺按超卖系数打折:到达散落时,同一时刻一起长出来的量小于承诺
+        总和,按比例预留即可。系数为 1.0 时与引入超卖之前完全一致。
         """
         available = self._speech_pool_available()
         committed = self._speech_running_committed_future()
+        ratio = self._speech_oversell_ratio()
+        if ratio < 1.0:
+            committed = int(committed * ratio)
         return available, committed, available - committed
+
+    def _speech_oversell_ratio(self) -> float:
+        """当前预留比例。1.0 = 全预留(不超卖),越小预留得越少。
+
+        系数只在控制窗结束时变,窗内每轮读同一个值:窗内反复变会让预算
+        抖动,放行的请求来不及反映到真实占用上。
+        """
+        return self._speech_oversell.beta
+
+    def _speech_real_usage(self) -> float:
+        """真实占用比例(0-1)= 已分出去的 KV ÷ 池总量。
+
+        口径与上游 ``token usage`` 对齐:只用 ``available_size()``,不含 radix
+        里可驱逐的部分。可驱逐的那些虽然能腾出来,但腾的代价是重算,不该被
+        当成"池子还空着"。目标峰值与硬上限都对着这个数,所以必须与日志里读到
+        的那个 ``token usage`` 是同一把尺子。
+        """
+        total = int(getattr(self.token_to_kv_pool_allocator, "size", 0) or 0)
+        if total <= 0:
+            total = int(getattr(self, "max_total_num_tokens", 0) or 0)
+        if total <= 0:
+            return 0.0
+        free = int(self.token_to_kv_pool_allocator.available_size())
+        return max(0.0, (total - free) / total)
+
+    def _speech_oversell_tick(self, now: float) -> None:
+        """采样轮调用:记一个占用读数,到控制窗就裁决一次系数。
+
+        占用读数取窗内峰值而不是均值:裁决要回答的是"这个窗最高到过多少",
+        均值会把短时冲高抹平,正是我们要防的那一下。
+        """
+        self._speech_oversell.observe_usage(self._speech_real_usage())
+        if self._speech_oversell_last_settle_ts == 0.0:
+            self._speech_oversell_last_settle_ts = now
+            return
+        if now - self._speech_oversell_last_settle_ts < speech_oversell.CONTROL_INTERVAL_S:
+            return
+        self._speech_oversell_last_settle_ts = now
+        before = self._speech_oversell.beta
+        after = self._speech_oversell.settle(
+            burst_ratio=self._speech_arrivals.burst_ratio(now),
+            completed_requests=calibrator.completed_requests,
+        )
+        if after != before:
+            logger.info(
+                f"speech-admit 超卖系数 {before:.2f} → {after:.2f}:"
+                f"{self._speech_oversell.reason}"
+            )
 
     def _speech_admit_budget(self) -> tuple[int, int, int, bool]:
         """返回 (可用空间, 在途承诺, 预算, 本轮是否重采样)。
@@ -2374,8 +2435,13 @@ class OmniScheduler(Generic[RequestDataT]):
             self._speech_admit_sample_ts = now
             self._speech_admit_window_reserved.clear()
             self._speech_admit_window_total = 0
+            self._speech_oversell_tick(now)
         available = self._speech_pool_available()
         committed = self._speech_admit_cached_committed + self._speech_admit_window_total
+        # 硬上限:真实占用到顶就一轮不放。超卖系数再保守也挡不住"所有请求同时
+        # 长出来"这一种;这一步是唯一不依赖任何估算的兜底。
+        if self._speech_real_usage() >= speech_oversell.HARD_STOP_USAGE:
+            return available, committed, 0, sampled
         return available, committed, available - committed, sampled
 
     def _speech_admit_usage_text(
@@ -2433,6 +2499,9 @@ class OmniScheduler(Generic[RequestDataT]):
         # 空队列也走完整流程:这样暂缓状态能正常归零(否则队列一空就跳过,
         # 下次有请求时 prev_held 还停在旧值,解除事件会丢)。
         available, committed, budget, sampled = self._speech_admit_budget()
+        # 超卖系数:1.0 = 全预留。小于 1 时按比例预留每个请求的未来输出。
+        # 一轮之内只读一次:同一轮里各请求用不同系数会让预算对不上账。
+        reserve_ratio = self._speech_oversell_ratio()
         admitted: list = []
         held: list = []
         with_estimate = 0
@@ -2445,22 +2514,29 @@ class OmniScheduler(Generic[RequestDataT]):
                 continue
             with_estimate += 1
             est = int(est)
+            # 按系数折算本次要预留的输出帧。下限 1:系数再小也不能零预留,
+            # 否则一个请求的输出完全不占空间,等于不设防。
+            est_reserved = max(1, int(est * reserve_ratio))
             # 下界 = 最小输入增量 1 + 估算输出帧。连下界都放不下就必然暂缓,
             # 不必每轮为它调 init_next_round_input()(radix 匹配有开销,反复
             # 改写 extend_range 也有副作用)。该 helper 返回值最小为 1,下界安全。
-            if budget < 1 + est:
+            if budget < 1 + est_reserved:
                 held.append(req)
                 continue
-            need = self._speech_admit_input_increment(req) + est
+            need = self._speech_admit_input_increment(req) + est_reserved
             if budget >= need:
                 admitted.append(req)
                 budget -= need  # 串行预留,防同批超卖
+                # 记"开始时刻":判据是请求进入 running batch 的时间分布,
+                # 不是客户端提交的时刻——同一毫秒提交、分几秒放行的输出
+                # 本来就是错开的。
+                self._speech_arrivals.observe(time.monotonic())
                 # 本采样窗口内已放行的输出帧记入承诺,防 1s 内每轮重复放行。
                 # 按 rid 去重:同一请求连续多轮被放行只记一次。
                 rid = getattr(req, "rid", None) or id(req)
                 if rid not in self._speech_admit_window_reserved:
-                    self._speech_admit_window_reserved[rid] = est
-                    self._speech_admit_window_total += est
+                    self._speech_admit_window_reserved[rid] = est_reserved
+                    self._speech_admit_window_total += est_reserved
             else:
                 held.append(req)
 
