@@ -2491,20 +2491,30 @@ class OmniScheduler(Generic[RequestDataT]):
         return (
             f"预计真实占用={real:.2f},"
             f"理论峰值上限={theoretical_peak_limit():.2f},"
-            f"剩余显存={self._speech_free_vram_gb():.1f}GB"
+            f"{self._speech_vram_text()}"
         )
 
-    def _speech_free_vram_gb(self) -> float:
-        """当前 CUDA 剩余显存(GB)。取不到返回 -1。
+    def _speech_vram_text(self) -> str:
+        """当前显存三个读数,回答「KV 之外的余量被谁吃光」。
 
         准入只管 KV 池,池外余量(权重后仅十几 GB)被 prefill 激活、图、
-        vocoder 批量共用。OOM 都是余量被吃光,所以这个读数是除 KV 之外
-        唯一能回答"余量还剩多少"的信号。
+        vocoder 进程共用。三者的关系:
+
+        - 剩余显存 = 整卡还剩多少(所有进程合计);
+        - AR 保留 = 本进程 torch 分配器向驱动要过的量;
+        - 剩余显存 − AR 保留 ≈ 别的进程(vocoder)占的量。
+
+        所以「剩余显存掉而 AR 保留不涨」= 另一个进程在长;
+        两者一起涨 = 本进程在长。
         """
         if not torch.cuda.is_available():
-            return -1.0
+            return "剩余显存=n/a"
         free, _total = torch.cuda.mem_get_info()
-        return free / 1e9
+        return (
+            f"剩余显存={free / 1e9:.1f}GB,"
+            f"AR已分配={torch.cuda.memory_allocated() / 1e9:.1f}GB,"
+            f"AR保留={torch.cuda.memory_reserved() / 1e9:.1f}GB"
+        )
 
     def _speech_split_waiting(self) -> tuple[list, list]:
         """把 waiting_queue 切成 (本轮可放行, 本轮暂缓)。
