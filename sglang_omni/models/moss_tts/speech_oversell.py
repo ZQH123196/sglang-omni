@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""准入的超卖系数：按到达时间区间决定能少预留多少未来输出。
+"""准入的预留比例：按到达时间区间决定能少预留多少未来输出。
 
 ## 为什么需要它
 
@@ -24,7 +24,7 @@
 
 ## 反馈
 
-系数本身由 AIMD 调：控制窗结束时看窗内真实占用峰值，低于目标就下调，
+预留比例本身由 AIMD 调：控制窗结束时看窗内真实占用峰值，低于目标就下调，
 高于目标就回头上调。上下限与步长见下方常量；首档（累计完成不足
 ``OVERSELL_AFTER_COMPLETIONS`` 个）一律不超卖，标定未稳时不赌。
 
@@ -54,12 +54,12 @@ TARGET_DEAD_BAND = 0.05
 # 硬上限：真实占用到此，调度器一轮不放行。只做兜底，正常控制不该碰到。
 HARD_STOP_USAGE = 0.95
 
-# 系数下限：再不济也留四成未来输出，不让池子裸奔。
-BETA_FLOOR = 0.40
+# 预留比例下限：再不济也留四成未来输出，不让池子裸奔。
+RESERVE_RATIO_FLOOR = 0.40
 
 # AIMD 步长。上调比下调快：超卖的代价（OOM / 驱逐重算）远高于保守的代价。
-BETA_STEP_DOWN = 0.10
-BETA_STEP_UP = 0.20
+RESERVE_RATIO_STEP_DOWN = 0.10
+RESERVE_RATIO_STEP_UP = 0.20
 
 # 累计完成多少个请求后才允许超卖。标定未稳时估算可能偏得没边。
 OVERSELL_AFTER_COMPLETIONS = 100
@@ -109,13 +109,16 @@ class OversellController:
     """AIMD 调节预留系数。只为裁决，不做 IO、不读调度器状态。"""
 
     def __init__(self) -> None:
-        self._beta = 1.0
+        self._reserve_ratio = 1.0
         self._peak_usage = 0.0
         self._last_reason = "初始：全预留"
+        # 裁决类别的稳定标识。与 reason 分开：reason 带读数会每次变，
+        # 类别只在「为什么这么裁」变了才变，日志按类别变化打点才有意义。
+        self._last_genre = "cold"
 
     @property
-    def beta(self) -> float:
-        return self._beta
+    def reserve_ratio(self) -> float:
+        return self._reserve_ratio
 
     @property
     def peak_usage(self) -> float:
@@ -126,6 +129,11 @@ class OversellController:
         """上一次裁决的原因，供日志用。"""
         return self._last_reason
 
+    @property
+    def genre(self) -> str:
+        """上一次裁决的类别：cold / burst / hard / low / high / band。"""
+        return self._last_genre
+
     def observe_usage(self, usage: float) -> None:
         """记一个窗内的真实占用读数；控制器自己取窗内峰值。"""
         if usage > self._peak_usage:
@@ -134,36 +142,46 @@ class OversellController:
     def settle(self, *, burst_ratio: float, completed_requests: int) -> float:
         """一个控制窗结束时裁决一次，返回新的系数。"""
         if completed_requests < OVERSELL_AFTER_COMPLETIONS:
-            self._beta = 1.0
+            self._reserve_ratio = 1.0
+            self._last_genre = "cold"
             self._last_reason = (
                 f"累计完成不足 {OVERSELL_AFTER_COMPLETIONS} 个"
                 f"（{completed_requests}），不超卖"
             )
         elif burst_ratio > BURST_RATIO_LIMIT:
-            self._beta = 1.0
+            self._reserve_ratio = 1.0
+            self._last_genre = "burst"
             self._last_reason = f"到达集中（并发度 {burst_ratio:.1f}），回到全预留"
         elif self._peak_usage >= HARD_STOP_USAGE:
-            self._beta = min(1.0, self._beta + BETA_STEP_UP)
+            self._last_genre = "hard"
+            self._reserve_ratio = min(1.0, self._reserve_ratio + RESERVE_RATIO_STEP_UP)
             self._last_reason = (
-                f"占用碰硬上限 {self._peak_usage:.2f}，回撤系数到 {self._beta:.2f}"
+                f"占用碰硬上限 {self._peak_usage:.2f}，"
+                f"预留比例回调到 {self._reserve_ratio:.2f}"
             )
         elif self._peak_usage < TARGET_PEAK_USAGE - TARGET_DEAD_BAND:
-            before = self._beta
-            self._beta = max(BETA_FLOOR, self._beta - BETA_STEP_DOWN)
+            before = self._reserve_ratio
+            self._last_genre = "low"
+            self._reserve_ratio = max(
+                RESERVE_RATIO_FLOOR, self._reserve_ratio - RESERVE_RATIO_STEP_DOWN
+            )
             self._last_reason = (
                 f"峰值 {self._peak_usage:.2f} 低于目标 {TARGET_PEAK_USAGE:.2f}，"
-                f"系数 {before:.2f} → {self._beta:.2f}"
+                f"预留比例 {before:.2f} → {self._reserve_ratio:.2f}"
             )
         elif self._peak_usage > TARGET_PEAK_USAGE:
-            before = self._beta
-            self._beta = min(1.0, self._beta + BETA_STEP_UP)
+            before = self._reserve_ratio
+            self._last_genre = "high"
+            self._reserve_ratio = min(1.0, self._reserve_ratio + RESERVE_RATIO_STEP_UP)
             self._last_reason = (
                 f"峰值 {self._peak_usage:.2f} 超过目标 {TARGET_PEAK_USAGE:.2f}，"
-                f"系数 {before:.2f} → {self._beta:.2f}"
+                f"预留比例 {before:.2f} → {self._reserve_ratio:.2f}"
             )
         else:
+            self._last_genre = "band"
             self._last_reason = (
-                f"峰值 {self._peak_usage:.2f} 在目标带内，系数保持 {self._beta:.2f}"
+                f"峰值 {self._peak_usage:.2f} 在目标带内，"
+                f"预留比例保持 {self._reserve_ratio:.2f}"
             )
         self._peak_usage = 0.0
-        return self._beta
+        return self._reserve_ratio

@@ -163,6 +163,10 @@ _SPEECH_ADMIT_SAMPLE_INTERVAL_S = 1.0
 # 容量准入日志的最小间隔(秒)。日志只在采样轮判定,天然 <=1 条/s;稳定态
 # 完全不打,只在状态翻转或排队数变化且超过该间隔时打一条。
 _SPEECH_ADMIT_LOG_INTERVAL_S = 5.0
+
+# 到达集中(burst)期间补打预留比例日志的间隔(秒)。这一类裁决不会改比例,
+# 靠比例变化打点永远看不到;排查"为什么没超卖"必须有这条。
+_SPEECH_BURST_LOG_INTERVAL_S = 30.0
 MAX_STREAM_ALLOCATION_ATTEMPTS = 65
 
 
@@ -611,11 +615,12 @@ class OmniScheduler(Generic[RequestDataT]):
         # 暂缓日志去重:记录上次采样时的暂缓数与上次打印时间,稳定态不刷屏。
         self._speech_admit_last_held: int = 0
         self._speech_admit_last_log_ts: float = 0.0
-        # 超卖控制:到达时间区间 + 真实占用反馈。系数 1.0 = 全预留(不超卖)。
+        # 超卖控制:到达时间区间 + 真实占用反馈。预留比例 1.0 = 全预留。
         # 判据与算法见 speech_oversell 模块;此处只持有状态并接线。
         self._speech_oversell = speech_oversell.OversellController()
         self._speech_arrivals = speech_oversell.ArrivalWindow()
         self._speech_oversell_last_settle_ts: float = 0.0
+        self._speech_oversell_burst_log_ts: float = 0.0
         self.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
         self.cur_batch = None
         self.last_batch = None
@@ -2352,8 +2357,8 @@ class OmniScheduler(Generic[RequestDataT]):
         的 O(N) 部分;其余量都是计数器。由 :meth:`_speech_admit_budget` 按
         _SPEECH_ADMIT_SAMPLE_INTERVAL_S 节流调用。
 
-        在途承诺按超卖系数打折:到达散落时,同一时刻一起长出来的量小于承诺
-        总和,按比例预留即可。系数为 1.0 时与引入超卖之前完全一致。
+        在途承诺按预留比例打折:到达散落时,同一时刻一起长出来的量小于承诺
+        总和,按比例预留即可。比例为 1.0 时与引入超卖之前完全一致。
         """
         available = self._speech_pool_available()
         committed = self._speech_running_committed_future()
@@ -2365,32 +2370,36 @@ class OmniScheduler(Generic[RequestDataT]):
     def _speech_oversell_ratio(self) -> float:
         """当前预留比例。1.0 = 全预留(不超卖),越小预留得越少。
 
-        系数只在控制窗结束时变,窗内每轮读同一个值:窗内反复变会让预算
+        比例只在控制窗结束时变,窗内每轮读同一个值:窗内反复变会让预算
         抖动,放行的请求来不及反映到真实占用上。
         """
-        return self._speech_oversell.beta
+        return self._speech_oversell.reserve_ratio
 
     def _speech_real_usage(self) -> float:
         """真实占用比例(0-1)= 已分出去的 KV ÷ 池总量。
 
-        口径与上游 ``token usage`` 对齐:只用 ``available_size()``,不含 radix
-        里可驱逐的部分。可驱逐的那些虽然能腾出来,但腾的代价是重算,不该被
-        当成"池子还空着"。目标峰值与硬上限都对着这个数,所以必须与日志里读到
-        的那个 ``token usage`` 是同一把尺子。
+        口径与准入预算一致:radix 里可驱逐的 KV 算空闲。两处必须同一把尺子,
+        否则会死锁:一批请求收尾后它们的 KV 挂在 radix 上,``available_size()``
+        见不到,占用读到 0.99 → 硬上限中止放行 → 没人跑就没人触发驱逐 →
+        准入永久停摆。2026-12-09 整书实测就是这个形态(running 掉到个位数,
+        排队 958 个全被暂缓,账本 0.00)。本轮改为与预算同尺。
         """
         total = int(getattr(self.token_to_kv_pool_allocator, "size", 0) or 0)
         if total <= 0:
             total = int(getattr(self, "max_total_num_tokens", 0) or 0)
         if total <= 0:
             return 0.0
-        free = int(self.token_to_kv_pool_allocator.available_size())
-        return max(0.0, (total - free) / total)
+        return max(0.0, (total - self._speech_pool_available()) / total)
 
     def _speech_oversell_tick(self, now: float) -> None:
         """采样轮调用:记一个占用读数,到控制窗就裁决一次系数。
 
         占用读数取窗内峰值而不是均值:裁决要回答的是"这个窗最高到过多少",
         均值会把短时冲高抹平,正是我们要防的那一下。
+
+        日志打点:预留比例变了、或裁决类别变了就打一条。到达集中(burst)是
+        本次排查的关键读数——它决定比例为什么没有下调,所以这一档每 30 秒
+        也补一条,否则整书跑完看不到一次"没超卖"的原因。
         """
         self._speech_oversell.observe_usage(self._speech_real_usage())
         if self._speech_oversell_last_settle_ts == 0.0:
@@ -2399,14 +2408,22 @@ class OmniScheduler(Generic[RequestDataT]):
         if now - self._speech_oversell_last_settle_ts < speech_oversell.CONTROL_INTERVAL_S:
             return
         self._speech_oversell_last_settle_ts = now
-        before = self._speech_oversell.beta
+        before = self._speech_oversell.reserve_ratio
+        genre_before = self._speech_oversell.genre
         after = self._speech_oversell.settle(
             burst_ratio=self._speech_arrivals.burst_ratio(now),
             completed_requests=calibrator.completed_requests,
         )
-        if after != before:
+        genre_after = self._speech_oversell.genre
+        burst_quiet = (
+            genre_after == "burst"
+            and now - self._speech_oversell_burst_log_ts >= _SPEECH_BURST_LOG_INTERVAL_S
+        )
+        if after != before or genre_after != genre_before or burst_quiet:
+            if burst_quiet:
+                self._speech_oversell_burst_log_ts = now
             logger.info(
-                f"speech-admit 超卖系数 {before:.2f} → {after:.2f}:"
+                f"speech-admit 预留比例 {before:.2f} → {after:.2f}:"
                 f"{self._speech_oversell.reason}"
             )
 
@@ -2438,7 +2455,7 @@ class OmniScheduler(Generic[RequestDataT]):
             self._speech_oversell_tick(now)
         available = self._speech_pool_available()
         committed = self._speech_admit_cached_committed + self._speech_admit_window_total
-        # 硬上限:真实占用到顶就一轮不放。超卖系数再保守也挡不住"所有请求同时
+        # 硬上限:真实占用到顶就一轮不放。预留比例再保守也挡不住"所有请求同时
         # 长出来"这一种;这一步是唯一不依赖任何估算的兜底。
         if self._speech_real_usage() >= speech_oversell.HARD_STOP_USAGE:
             return available, committed, 0, sampled
@@ -2473,8 +2490,21 @@ class OmniScheduler(Generic[RequestDataT]):
         real = projected / safety_factor() / total
         return (
             f"预计真实占用={real:.2f},"
-            f"理论峰值上限={theoretical_peak_limit():.2f}"
+            f"理论峰值上限={theoretical_peak_limit():.2f},"
+            f"剩余显存={self._speech_free_vram_gb():.1f}GB"
         )
+
+    def _speech_free_vram_gb(self) -> float:
+        """当前 CUDA 剩余显存(GB)。取不到返回 -1。
+
+        准入只管 KV 池,池外余量(权重后仅十几 GB)被 prefill 激活、图、
+        vocoder 批量共用。OOM 都是余量被吃光,所以这个读数是除 KV 之外
+        唯一能回答"余量还剩多少"的信号。
+        """
+        if not torch.cuda.is_available():
+            return -1.0
+        free, _total = torch.cuda.mem_get_info()
+        return free / 1e9
 
     def _speech_split_waiting(self) -> tuple[list, list]:
         """把 waiting_queue 切成 (本轮可放行, 本轮暂缓)。
@@ -2499,8 +2529,8 @@ class OmniScheduler(Generic[RequestDataT]):
         # 空队列也走完整流程:这样暂缓状态能正常归零(否则队列一空就跳过,
         # 下次有请求时 prev_held 还停在旧值,解除事件会丢)。
         available, committed, budget, sampled = self._speech_admit_budget()
-        # 超卖系数:1.0 = 全预留。小于 1 时按比例预留每个请求的未来输出。
-        # 一轮之内只读一次:同一轮里各请求用不同系数会让预算对不上账。
+        # 预留比例:1.0 = 全预留。小于 1 时按比例预留每个请求的未来输出。
+        # 一轮之内只读一次:同一轮里各请求用不同比例会让预算对不上账。
         reserve_ratio = self._speech_oversell_ratio()
         admitted: list = []
         held: list = []

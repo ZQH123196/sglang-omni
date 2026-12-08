@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""超卖系数：按「进入 running batch 的开始时刻」是否散落来决定预留比例。
+"""预留比例：按「进入 running batch 的开始时刻」是否散落来决定能少预留多少。
 
 怕的是两件事：
 
@@ -55,7 +55,7 @@ def test_ratio_never_goes_below_floor():
     for _ in range(50):
         controller.observe_usage(0.30)
         controller.settle(burst_ratio=1.0, completed_requests=1000)
-    assert controller.beta == oversell.BETA_FLOOR
+    assert controller.reserve_ratio == oversell.RESERVE_RATIO_FLOOR
 
 
 def test_simultaneous_starts_restore_full_reservation():
@@ -63,7 +63,7 @@ def test_simultaneous_starts_restore_full_reservation():
     for _ in range(5):
         controller.observe_usage(0.30)
         controller.settle(burst_ratio=1.0, completed_requests=1000)
-    assert controller.beta < 1.0
+    assert controller.reserve_ratio < 1.0
 
     controller.observe_usage(0.60)
     assert controller.settle(
@@ -77,7 +77,7 @@ def test_usage_past_the_hard_stop_backs_off():
     for _ in range(3):
         controller.observe_usage(0.30)
         controller.settle(burst_ratio=1.0, completed_requests=1000)
-    lowered = controller.beta
+    lowered = controller.reserve_ratio
 
     controller.observe_usage(oversell.HARD_STOP_USAGE)
     assert controller.settle(burst_ratio=1.0, completed_requests=1000) > lowered
@@ -88,7 +88,7 @@ def test_peak_above_target_backs_off():
     for _ in range(3):
         controller.observe_usage(0.30)
         controller.settle(burst_ratio=1.0, completed_requests=1000)
-    lowered = controller.beta
+    lowered = controller.reserve_ratio
 
     controller.observe_usage(0.95)
     assert controller.settle(burst_ratio=1.0, completed_requests=1000) > lowered
@@ -98,7 +98,7 @@ def test_peak_inside_the_dead_band_holds_still():
     controller = oversell.OversellController()
     controller.observe_usage(0.30)
     controller.settle(burst_ratio=1.0, completed_requests=1000)
-    held = controller.beta
+    held = controller.reserve_ratio
 
     controller.observe_usage(oversell.TARGET_PEAK_USAGE - oversell.TARGET_DEAD_BAND / 2)
     assert controller.settle(burst_ratio=1.0, completed_requests=1000) == held
@@ -108,3 +108,27 @@ def test_window_only_keeps_recent_starts():
     window = _window_with([0.0, 0.5, 1.0])
     # 越过整个窗口后，旧时刻不再参与判定。
     assert window.burst_ratio(oversell.ARRIVAL_WINDOW_S + 10.0) == 0.0
+
+
+def test_genre_names_why_the_ratio_did_not_move():
+    """一轮下来比例没动时，日志要能说出是哪一档挡住的。"""
+    controller = oversell.OversellController()
+    assert controller.genre == "cold"
+
+    controller.settle(burst_ratio=1.0, completed_requests=0)
+    assert controller.genre == "cold"
+
+    controller.settle(
+        burst_ratio=oversell.BURST_RATIO_LIMIT + 1, completed_requests=1000
+    )
+    assert controller.genre == "burst"
+    assert controller.reserve_ratio == 1.0
+
+    controller.observe_usage(0.50)
+    controller.settle(burst_ratio=1.0, completed_requests=1000)
+    assert controller.genre == "low"
+    assert controller.reserve_ratio < 1.0
+
+    controller.observe_usage(oversell.TARGET_PEAK_USAGE)
+    controller.settle(burst_ratio=1.0, completed_requests=1000)
+    assert controller.genre == "band"
