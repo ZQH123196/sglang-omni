@@ -11,10 +11,28 @@ mb() {
     awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1e6 }'
 }
 
-log "同步代码: git pull --rebase (GitHub 慢时会停在这一步)"
-git pull --rebase
-git switch my-deploy
-log "代码同步完成, 当前分支: $(git rev-parse --abbrev-ref HEAD)"
+# 部署机上的 sglang-omni 是纯镜像：分支固定 my-deploy，不得有本地提交或未提交改动。
+#
+# 旧实现先 `git pull --rebase` 再 `git switch my-deploy`：pull 拉的是"当时所在的
+# 分支"，本地提交还会被 rebase 到新基线上。结果是本地提交不但留下来，SHA 也变了
+# ——部署机上因此长出过 origin 上不存在的提交。改为先取远端、再切分支、最后硬对齐。
+log "同步代码: 对齐到 origin/my-deploy (GitHub 慢时会停在这一步)"
+git fetch origin my-deploy
+git switch my-deploy 2>/dev/null || git switch -c my-deploy --track origin/my-deploy
+
+# 丢弃前先记账：本地提交与未提交改动都该是零。有就说明有人违反了"只在本地改"，
+# 对齐会把它抹掉，至少让日志留下痕迹。
+local_commits=$(git rev-list --count origin/my-deploy..HEAD 2>/dev/null || echo 0)
+if [ "$local_commits" != "0" ]; then
+    log "警告: 部署机有 $local_commits 个本地提交, 将被丢弃:"
+    git log --oneline origin/my-deploy..HEAD | head -5
+fi
+if [ -n "$(git status --porcelain)" ]; then
+    log "警告: 部署机有未提交改动, 将被丢弃:"
+    git status --short | head -5
+fi
+git reset --hard origin/my-deploy
+log "代码同步完成, 当前提交: $(git rev-parse --short HEAD)"
 
 # --- 环境准备 ---
 # 强制优先加载系统自带的（更新的）C++ 基础库
