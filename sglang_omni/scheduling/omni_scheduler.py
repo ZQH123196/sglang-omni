@@ -2491,8 +2491,25 @@ class OmniScheduler(Generic[RequestDataT]):
         return (
             f"预计真实占用={real:.2f},"
             f"理论峰值上限={theoretical_peak_limit():.2f},"
+            f"{self._speech_pool_text()},"
             f"{self._speech_vram_text()}"
         )
+
+    def _speech_pool_text(self) -> str:
+        """KV 池的两个量,回答「准入为什么暂缓」。
+
+        - 空闲 = allocator free list,归还后才能被新请求直接拿到;
+        - 可驱逐 = radix 上挂着的旧请求 KV,分配时能被挤掉但代价是重算。
+
+        准入预算把两者都算可用;若硬上限只认空闲,可驱逐一多就会把池子
+        误判成满,准入停摆。这两个数并排打出来,一眼能看出是不是这种形态。
+        """
+        pool = self.token_to_kv_pool_allocator
+        free = int(pool.available_size())
+        evictable = getattr(self.tree_cache, "evictable_size", 0)
+        if callable(evictable):
+            evictable = evictable()
+        return f"KV空闲={free},KV可驱逐={int(evictable or 0)}"
 
     def _speech_vram_text(self) -> str:
         """当前显存三个读数,回答「KV 之外的余量被谁吃光」。
