@@ -145,6 +145,7 @@ chore(deploy): 部署层重放到 upstream/main(YYYY-MM-DD)
 ## 已知现象
 
 - `git fetch upstream` 会打印 `files` backend / 无法存引用 的警告，属正常，只影响个别远端分支引用，不影响 `upstream/main`。
+- `git push` 走 HTTPS 会被拒：token 没有 `workflow` 权限，而上游含 `.github/workflows/`。`origin` 的 push URL 已设为 SSH（`git@github.com:ZQH123196/sglang-omni.git`），fetch 仍走 HTTPS。换机器时先确认这条。
 - `start_tts.sh` 不做 `git pull`：部署机若在启动时拉取，压缩重写的历史会让 pull 撞分叉。同步一律人工执行。
 - `CLAUDE.md` 是 `AGENTS.md` 的软链，改其一即可。
 - backup tag 命名沿用 `backup/my-deploy-YYYYMMDD`，仓库里已有 `20261007` / `20261017` / `20261022`。
