@@ -1,0 +1,19 @@
+# MOSS-TTS 生产部署配置（H200 / A100-80G 多进程布局）
+# 用法: sgl-omni serve --config examples/configs/moss_tts_prod.yaml ...
+#
+# gpu_memory_fraction 显式钉在 0.60：上游 #2859 把 AR 预算从 0.72 降到 0.60，
+# 给图捕获腾 headroom（prefill 精确长度 1-512 + vocoder 单段 ≤128 帧）。
+# 显式写死是为了不随上游默认值漂移；80G 卡上 0.60 ≈ 48G KV。
+config_cls: MossTTSPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-v1.5
+
+stages:
+  tts_engine:
+    gpu_memory_fraction: 0.60
+    engine:
+      # 准入上限取 1024：这一门不再做人为限制，真正的闸门是 KV 池（约 325k token）。
+      # cuda_graph_max_bs 必须 ≥ max_running_requests，否则启动期直接 ValueError。
+      # 两者同值，图捕获按默认阶梯铺到 1024。
+      max_running_requests: 1024
+      cuda_graph_max_bs: 1024
+      max_prefill_tokens: 35000
