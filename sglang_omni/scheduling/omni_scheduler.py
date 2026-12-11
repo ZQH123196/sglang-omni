@@ -27,7 +27,7 @@ from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
-from typing import Callable, Generic, Literal
+from typing import Any, Callable, Generic, Literal
 
 import sglang.srt.runtime_context as runtime_context
 import torch
@@ -103,6 +103,12 @@ from sglang.srt.speculative.dflash_utils import is_dflash_sampling_verify_availa
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import DynamicGradMode, broadcast_pyobj
+from sglang_omni.models.moss_tts.speech_budget import (
+    calibrator,
+    safety_factor,
+    theoretical_peak_limit,
+)
+from sglang_omni.models.moss_tts import speech_oversell
 from typing_extensions import TypedDict
 
 from sglang_omni.admission import (
@@ -201,6 +207,17 @@ _COMPLETED_REQUEST_ID_LIMIT = 10000
 _PENDING_STREAM_REQUEST_LIMIT = 10000
 _PENDING_STREAM_REQUEST_RETAINED = 5000
 _IDLE_WAIT_S = 0.02
+# 容量准入账本重算周期(秒)。在途承诺需遍历 running 请求 O(N),每轮算太浪费;
+# 每 1s 重算一次,其余轮次只读 O(1) 池子计数器。池子每秒仅变化约 0.3%,
+# 1s 的滞后远小于安全余量。
+_SPEECH_ADMIT_SAMPLE_INTERVAL_S = 1.0
+# 容量准入日志的最小间隔(秒)。日志只在采样轮判定,天然 <=1 条/s;稳定态
+# 完全不打,只在状态翻转或排队数变化且超过该间隔时打一条。
+_SPEECH_ADMIT_LOG_INTERVAL_S = 5.0
+
+# 到达集中(burst)期间补打预留比例日志的间隔(秒)。这一类裁决不会改比例,
+# 靠比例变化打点永远看不到;排查"为什么没超卖"必须有这条。
+_SPEECH_BURST_LOG_INTERVAL_S = 30.0
 # note (0xjeffro): wake_on_admission_ready blocks on an event while admissions are pending; this bounds the wait for anything that does not signal it (admin actions, futures without add_done_callback).
 _ADMISSION_WAKE_TIMEOUT_S = 0.002
 MAX_STREAM_ALLOCATION_ATTEMPTS = 65
@@ -740,6 +757,26 @@ class OmniScheduler(Generic[RequestDataT]):
             abort=self._abort_waiting,  # noqa: leading-underscore  # upstream scheduler contract
         )
         self.log_schedule_decisions = get_observability().log_schedule_decisions
+        # Speech capacity admission (MOSS-TTS): 只做"本轮哪些请求能放行"的
+        # 切分,不维护第二套队列。见 _speech_split_waiting / get_new_batch_prefill。
+        self._speech_admit_banner_logged: bool = False
+        self._speech_admit_no_estimate_logged: bool = False
+        self._speech_admit_init_fallback_logged: bool = False
+        # 账本采样缓存:上次重算时间、缓存的在途承诺、采样窗口内已放行请求
+        # 的未来输出帧(按 rid 去重,防放行但未被上游取走的请求重复累计)。
+        self._speech_admit_sample_ts: float = 0.0
+        self._speech_admit_cached_committed: int = 0
+        self._speech_admit_window_reserved: dict = {}
+        self._speech_admit_window_total: int = 0
+        # 暂缓日志去重:记录上次采样时的暂缓数与上次打印时间,稳定态不刷屏。
+        self._speech_admit_last_held: int = 0
+        self._speech_admit_last_log_ts: float = 0.0
+        # 超卖控制:到达时间区间 + 真实占用反馈。预留比例 1.0 = 全预留。
+        # 判据与算法见 speech_oversell 模块;此处只持有状态并接线。
+        self._speech_oversell = speech_oversell.OversellController()
+        self._speech_arrivals = speech_oversell.ArrivalWindow()
+        self._speech_oversell_last_settle_ts: float = 0.0
+        self._speech_oversell_burst_log_ts: float = 0.0
         self.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
         self.running_reqs = KeyedReqList(ListKind.DECODING)
         self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
@@ -2984,6 +3021,368 @@ class OmniScheduler(Generic[RequestDataT]):
             )
         )
 
+    def _speech_running_committed_future(self) -> int:
+        """已运行请求"还没长完"的输出帧承诺总和。
+
+        每个 running 请求的估算输出帧数(``_moss_speech_frames``)减去已生成
+        帧数(``len(req.output_ids)``),剩下的就是它未来 decode 还要占用池子
+        的量。``pool.available_size()`` 已含它们当前已分配的部分,所以准入时
+        只扣这个"未来还要长出来的"部分,避免与已分配量重复计算。
+
+        推导:effective_free = available - Σ(remaining_output_i)
+                            = total - Σ(allocated_i) - Σ(estimated_output_i - decoded_i)
+                            = total - Σ(allocated_input_i + estimated_output_i)
+                            = total - Σ(running 请求峰值足迹)
+
+        无估算的 running 请求不计入(无法预判),由调用方日志暴露。
+        """
+        running_batch = self.running_batch
+        if not running_batch or not running_batch.reqs:
+            return 0
+        committed = 0
+        for req in running_batch.reqs:
+            estimated_output = getattr(req, "_moss_speech_frames", None)
+            if estimated_output is None:
+                continue
+            decoded_so_far = len(req.output_ids)
+            remaining = int(estimated_output) - decoded_so_far
+            if remaining > 0:
+                committed += remaining
+        return committed
+
+    def _speech_admit_input_increment(self, req: Any) -> int:
+        """radix 命中后输入真实增量;失败回退全量(行为退化为现状)。
+
+        旧尺子用 ``len(req.origin_input_ids)`` 全量算输入,但同文本并发时
+        输入 KV 大部分被 radix 共享(实测 3910 输入里 3909 命中),实际只
+        新增 1 token,尺子超卖预留 3909 倍,池子剩 37% 空也判"放不下",
+        峰值卡 0.63。
+
+        修复:主动调 ``req.init_next_round_input()``(SGLang Req 自带方法,
+        上游 prefill 本就要调,这里提前调一次),让它算 radix、把真实增量
+        填到 ``req.extend_range.length``。尺子读这个字段替代全长。
+
+        不动上游源码,只在 fork 里调现成方法。失败/无方法回退全长,
+        行为退化为现状,不会更糟。
+        """
+        init = getattr(req, "init_next_round_input", None)
+        if not callable(init):
+            return len(req.origin_input_ids)
+        try:
+            init()
+        except Exception as error:
+            if not self._speech_admit_init_fallback_logged:
+                self._speech_admit_init_fallback_logged = True
+                logger.info(
+                    f"speech-admit 输入增量计算失败,回退全量输入:"
+                    f"请求={getattr(req, 'rid', '?')},原因={error!r};该提示只打一次",
+                    exc_info=True,
+                )
+            else:
+                pass
+            return len(req.origin_input_ids)
+        ext = getattr(req, "extend_range", None)
+        if ext is None:
+            return len(req.origin_input_ids)
+        length = int(getattr(ext, "length", 0) or 0)
+        return max(1, length)  # radix 全命中时为 0,兜底 1
+
+    def _speech_pool_available(self) -> int:
+        """O(1) 读池子计数器,每轮调度都调,用于实时刹车。
+
+        可用空间 = allocator 真空闲 + radix cache 可驱逐部分。请求完成后 KV
+        不回 free list,而是挂在 radix tree 上变成 evictable(见
+        release_request_kv_cache 的 checkpoint=True)。只看 available_size()
+        会把这部分当成"已占用",随运行越算越紧、最终把并发饿死;上游需要时
+        本来就会 evict 它,所以算作可用才对齐池子的真实能力。
+        """
+        pool = self.token_to_kv_pool_allocator
+        evictable = getattr(self.tree_cache, "evictable_size", 0)
+        if callable(evictable):
+            evictable = evictable()
+        return pool.available_size() + int(evictable or 0)
+
+    def _speech_effective_free(self) -> tuple[int, int, int]:
+        """完整重算账本 (可用空间, 在途承诺, 预算),仅在采样轮调用。
+
+        在途承诺要遍历 running_batch.reqs 累加各请求的剩余输出帧,是这里唯一
+        的 O(N) 部分;其余量都是计数器。由 :meth:`_speech_admit_budget` 按
+        _SPEECH_ADMIT_SAMPLE_INTERVAL_S 节流调用。
+
+        在途承诺按预留比例打折:到达散落时,同一时刻一起长出来的量小于承诺
+        总和,按比例预留即可。比例为 1.0 时与引入超卖之前完全一致。
+        """
+        available = self._speech_pool_available()
+        committed = self._speech_running_committed_future()
+        ratio = self._speech_oversell_ratio()
+        if ratio < 1.0:
+            committed = int(committed * ratio)
+        return available, committed, available - committed
+
+    def _speech_oversell_ratio(self) -> float:
+        """当前预留比例。1.0 = 全预留(不超卖),越小预留得越少。
+
+        比例只在控制窗结束时变,窗内每轮读同一个值:窗内反复变会让预算
+        抖动,放行的请求来不及反映到真实占用上。
+        """
+        return self._speech_oversell.reserve_ratio
+
+    def _speech_real_usage(self) -> float:
+        """真实占用比例(0-1)= 已分出去的 KV ÷ 池总量。
+
+        口径与准入预算一致:radix 里可驱逐的 KV 算空闲。两处必须同一把尺子,
+        否则会死锁:一批请求收尾后它们的 KV 挂在 radix 上,``available_size()``
+        见不到,占用读到 0.99 → 硬上限中止放行 → 没人跑就没人触发驱逐 →
+        准入永久停摆。2026-12-09 整书实测就是这个形态(running 掉到个位数,
+        排队 958 个全被暂缓,账本 0.00)。本轮改为与预算同尺。
+        """
+        total = int(getattr(self.token_to_kv_pool_allocator, "size", 0) or 0)
+        if total <= 0:
+            total = int(getattr(self, "max_total_num_tokens", 0) or 0)
+        if total <= 0:
+            return 0.0
+        return max(0.0, (total - self._speech_pool_available()) / total)
+
+    def _speech_oversell_tick(self, now: float) -> None:
+        """采样轮调用:记一个占用读数,到控制窗就裁决一次系数。
+
+        占用读数取窗内峰值而不是均值:裁决要回答的是"这个窗最高到过多少",
+        均值会把短时冲高抹平,正是我们要防的那一下。
+
+        日志打点:预留比例变了、或裁决类别变了就打一条。到达集中(burst)是
+        本次排查的关键读数——它决定比例为什么没有下调,所以这一档每 30 秒
+        也补一条,否则整书跑完看不到一次"没超卖"的原因。
+        """
+        self._speech_oversell.observe_usage(self._speech_real_usage())
+        if self._speech_oversell_last_settle_ts == 0.0:
+            self._speech_oversell_last_settle_ts = now
+            return
+        if now - self._speech_oversell_last_settle_ts < speech_oversell.CONTROL_INTERVAL_S:
+            return
+        self._speech_oversell_last_settle_ts = now
+        before = self._speech_oversell.reserve_ratio
+        genre_before = self._speech_oversell.genre
+        after = self._speech_oversell.settle(
+            burst_ratio=self._speech_arrivals.burst_ratio(now),
+            completed_requests=calibrator.completed_requests,
+        )
+        genre_after = self._speech_oversell.genre
+        burst_quiet = (
+            genre_after == "burst"
+            and now - self._speech_oversell_burst_log_ts >= _SPEECH_BURST_LOG_INTERVAL_S
+        )
+        if after != before or genre_after != genre_before or burst_quiet:
+            if burst_quiet:
+                self._speech_oversell_burst_log_ts = now
+            logger.info(
+                f"speech-admit 预留比例 {before:.2f} → {after:.2f}:"
+                f"{self._speech_oversell.reason}"
+            )
+
+    def _speech_admit_budget(self) -> tuple[int, int, int, bool]:
+        """返回 (可用空间, 在途承诺, 预算, 本轮是否重采样)。
+
+        分工:
+        - 可用空间每轮 O(1) 实时读,池子被占立即反映,刹车不延迟。
+        - 在途承诺(遍历 running 请求 O(N))每 1s 重算一次并缓存。池子每秒
+          只变化约 0.3%,缓存 1s 的滞后是保守方向(available 已随 decode
+          减少,承诺却仍按采样值算),只会少放行、不会超卖。
+        - 采样窗口内已放行请求的估算输出帧必须补扣:否则 1s 内每轮都按旧
+          承诺放行同一块空间,会连续超卖。按 rid 去重,放行但未被上游取走、
+          下轮仍在 waiting_queue 的请求只累计一次;下次采样时它们已进入
+          running_batch,由完整重算接管,窗口清空。
+          边界:采样轮清空窗口时,极少数刚放行、还没进 running_batch 的请求
+          会被完整重算漏掉一轮(<=1s),但其输入 KV 已实时扣掉 available,
+          且池子每秒仅变化 0.3%,不构成超卖风险。
+        """
+        now = time.monotonic()
+        sampled = (
+            now - self._speech_admit_sample_ts >= _SPEECH_ADMIT_SAMPLE_INTERVAL_S
+        )
+        if sampled:
+            _, self._speech_admit_cached_committed, _ = self._speech_effective_free()
+            self._speech_admit_sample_ts = now
+            self._speech_admit_window_reserved.clear()
+            self._speech_admit_window_total = 0
+            self._speech_oversell_tick(now)
+        available = self._speech_pool_available()
+        committed = self._speech_admit_cached_committed + self._speech_admit_window_total
+        # 硬上限:真实占用到顶就一轮不放。预留比例再保守也挡不住"所有请求同时
+        # 长出来"这一种;这一步是唯一不依赖任何估算的兜底。
+        if self._speech_real_usage() >= speech_oversell.HARD_STOP_USAGE:
+            return available, committed, 0, sampled
+        return available, committed, available - committed, sampled
+
+    def _speech_admit_usage_text(
+        self, available: int, running_committed_future: int
+    ) -> str:
+        """把准入账本换算成"真实占用"口径的 0-1 比例,便于和 token usage 对照。
+
+        账本值 = (不可回收占用 + running 请求未来还要长出来的输出帧) / 池总量
+               = (total - 可用空间 + running_committed_future) / total
+               = (total - effective_free) / total
+
+        注意:这里不是上游 metrics 的 token usage。估算输出帧由
+        ``estimate_output_frames()`` 给出、已乘 ``safety_factor()`` 放大,
+        所以账本值的上限是 1.00(准入规则本来就是"把账本填满到 1.00"),
+        把 0.99 当成真实占用率会误判成超卖。
+
+        因此统一除以 ``safety_factor()`` 换算回真实口径,才能和
+        ``theoretical_peak_limit() = 1/safety_factor()``、以及上游
+        ``token usage`` 直接比较。输入增量经 radix 共享后占比很小,
+        忽略其"未放大"带来的偏差。
+        """
+        pool = self.token_to_kv_pool_allocator
+        total = int(getattr(pool, "size", 0) or 0)
+        if total <= 0:
+            total = int(getattr(self, "max_total_num_tokens", 0) or 0)
+        if total <= 0:
+            return f"预计真实占用=n/a,理论峰值上限={theoretical_peak_limit():.2f}"
+        projected = total - available + running_committed_future
+        real = projected / safety_factor() / total
+        return (
+            f"预计真实占用={real:.2f},"
+            f"理论峰值上限={theoretical_peak_limit():.2f},"
+            f"{self._speech_pool_text()},"
+            f"{self._speech_vram_text()}"
+        )
+
+    def _speech_pool_text(self) -> str:
+        """KV 池的两个量,回答「准入为什么暂缓」。
+
+        - 空闲 = allocator free list,归还后才能被新请求直接拿到;
+        - 可驱逐 = radix 上挂着的旧请求 KV,分配时能被挤掉但代价是重算。
+
+        准入预算把两者都算可用;若硬上限只认空闲,可驱逐一多就会把池子
+        误判成满,准入停摆。这两个数并排打出来,一眼能看出是不是这种形态。
+        """
+        pool = self.token_to_kv_pool_allocator
+        free = int(pool.available_size())
+        evictable = getattr(self.tree_cache, "evictable_size", 0)
+        if callable(evictable):
+            evictable = evictable()
+        return f"KV空闲={free},KV可驱逐={int(evictable or 0)}"
+
+    def _speech_vram_text(self) -> str:
+        """当前显存三个读数,回答「KV 之外的余量被谁吃光」。
+
+        准入只管 KV 池,池外余量(权重后仅十几 GB)被 prefill 激活、图、
+        vocoder 进程共用。三者的关系:
+
+        - 剩余显存 = 整卡还剩多少(所有进程合计);
+        - AR 保留 = 本进程 torch 分配器向驱动要过的量;
+        - 剩余显存 − AR 保留 ≈ 别的进程(vocoder)占的量。
+
+        所以「剩余显存掉而 AR 保留不涨」= 另一个进程在长;
+        两者一起涨 = 本进程在长。
+        """
+        if not torch.cuda.is_available():
+            return "剩余显存=n/a"
+        free, _total = torch.cuda.mem_get_info()
+        return (
+            f"剩余显存={free / 1e9:.1f}GB,"
+            f"AR已分配={torch.cuda.memory_allocated() / 1e9:.1f}GB,"
+            f"AR保留={torch.cuda.memory_reserved() / 1e9:.1f}GB"
+        )
+
+    def _speech_split_waiting(self) -> tuple[list, list]:
+        """把 waiting_queue 切成 (本轮可放行, 本轮暂缓)。
+
+        唯一规则:新请求的峰值足迹(radix 后输入增量 + 估算输出帧)放得下才
+        放行。调用方在 try/finally 里临时截断 waiting_queue,结束后把暂缓的
+        放回队首——下一轮重新评估,不需要第二套队列、不需要定时归还。
+
+        预算 = 真空闲 + radix 可驱逐 − running 请求未来增长;循环内串行扣减
+        防同一批超卖。无估算字段的请求放行,由上游兜底。预算由
+        :meth:`_speech_admit_budget` 给出:池子可用空间每轮实时读(释放立即
+        反映),在途承诺每 1s 重算一次;因此"释放→放行"在承诺侧最多滞后 1s,
+        且方向保守。
+        """
+        if not self._speech_admit_banner_logged:
+            self._speech_admit_banner_logged = True
+            logger.info(
+                f"speech-admit 容量准入已启用:"
+                f"并发上限={self.max_running_requests},"
+                f"入口=get_new_batch_prefill 前置钩子"
+            )
+        # 空队列也走完整流程:这样暂缓状态能正常归零(否则队列一空就跳过,
+        # 下次有请求时 prev_held 还停在旧值,解除事件会丢)。
+        available, committed, budget, sampled = self._speech_admit_budget()
+        # 预留比例:1.0 = 全预留。小于 1 时按比例预留每个请求的未来输出。
+        # 一轮之内只读一次:同一轮里各请求用不同比例会让预算对不上账。
+        reserve_ratio = self._speech_oversell_ratio()
+        admitted: list = []
+        held: list = []
+        with_estimate = 0
+        without_estimate = 0
+        for req in self.waiting_queue:
+            est = getattr(req, "_moss_speech_frames", None)
+            if est is None:
+                without_estimate += 1
+                admitted.append(req)
+                continue
+            with_estimate += 1
+            est = int(est)
+            # 按系数折算本次要预留的输出帧。下限 1:系数再小也不能零预留,
+            # 否则一个请求的输出完全不占空间,等于不设防。
+            est_reserved = max(1, int(est * reserve_ratio))
+            # 下界 = 最小输入增量 1 + 估算输出帧。连下界都放不下就必然暂缓,
+            # 不必每轮为它调 init_next_round_input()(radix 匹配有开销,反复
+            # 改写 extend_range 也有副作用)。该 helper 返回值最小为 1,下界安全。
+            if budget < 1 + est_reserved:
+                held.append(req)
+                continue
+            need = self._speech_admit_input_increment(req) + est_reserved
+            if budget >= need:
+                admitted.append(req)
+                budget -= need  # 串行预留,防同批超卖
+                # 记"开始时刻":判据是请求进入 running batch 的时间分布,
+                # 不是客户端提交的时刻——同一毫秒提交、分几秒放行的输出
+                # 本来就是错开的。
+                self._speech_arrivals.observe(time.monotonic())
+                # 本采样窗口内已放行的输出帧记入承诺,防 1s 内每轮重复放行。
+                # 按 rid 去重:同一请求连续多轮被放行只记一次。
+                rid = getattr(req, "rid", None) or id(req)
+                if rid not in self._speech_admit_window_reserved:
+                    self._speech_admit_window_reserved[rid] = est_reserved
+                    self._speech_admit_window_total += est_reserved
+            else:
+                held.append(req)
+
+        # 日志只在采样轮判定:天然 <=1 条/s,且稳定态(暂缓数不变)完全不打。
+        # 其余轮次连字符串都不拼,不产生任何 INFO。
+        if sampled:
+            held_count = len(held)
+            prev_held = self._speech_admit_last_held
+            state_flip = (held_count == 0) != (prev_held == 0)
+            now = time.monotonic()
+            if state_flip or (
+                held_count != prev_held
+                and now - self._speech_admit_last_log_ts >= _SPEECH_ADMIT_LOG_INTERVAL_S
+            ):
+                self._speech_admit_last_log_ts = now
+                if held_count:
+                    logger.info(
+                        f"speech-admit 暂缓:{held_count} 个请求本轮不参与调度,"
+                        f"{self._speech_admit_usage_text(available, committed)}"
+                    )
+                else:
+                    logger.info(
+                        "speech-admit 暂缓解除,"
+                        f"{self._speech_admit_usage_text(available, committed)}"
+                    )
+            self._speech_admit_last_held = held_count
+            all_without_estimate = with_estimate == 0 and without_estimate > 0
+            if all_without_estimate and not self._speech_admit_no_estimate_logged:
+                self._speech_admit_no_estimate_logged = True
+                logger.info(
+                    f"speech-admit 缺少估算:{without_estimate} 个等待请求"
+                    f"没有 _moss_speech_frames,准入无法约束(preprocess 未挂字段?)"
+                )
+            elif not all_without_estimate:
+                self._speech_admit_no_estimate_logged = False
+        return admitted, held
+
     def get_next_batch_to_run(self) -> ScheduleBatch | None:
         """Keep batch ownership in Omni while borrowing native batch selection."""
         for attempt in range(2 if self.enable_plain_fallback else 1):
@@ -3359,6 +3758,34 @@ class OmniScheduler(Generic[RequestDataT]):
             return _Upstream.get_prefill_adder_class(self)
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        # 账本必须最先跑:上游 coalesce 的"最老请求截止期"只应度量真正待批的
+        # 请求。暂缓的请求暂时移出队列,调用结束后按原位置放回,下一轮重新评估。
+        _admitted, held = self._speech_split_waiting()
+        if not held:
+            return self._get_new_batch_prefill_inner(running_batch)
+        # 记下原始顺序:恢复时按原位置稳定归并,否则把 held 无条件前置会
+        # 逐轮累积打乱 FIFO,上游 parked_requests 的前置也会叠加进来。
+        # 调用期间新入队的请求没有原位置,稳定排序把它们留在末尾。
+        order = {id(req): i for i, req in enumerate(self.waiting_queue)}
+        held_queue = IndexedReqList(
+            ListKind.WAITING,
+            abort=self._abort_waiting,  # noqa: leading-underscore  # upstream scheduler contract
+        )
+        move(held, held_queue)
+        try:
+            return self._get_new_batch_prefill_inner(running_batch)
+        finally:
+            move(list(held_queue), self.waiting_queue)
+            self.waiting_queue.reorder(
+                sorted(
+                    self.waiting_queue,
+                    key=lambda req: order.get(id(req), len(order)),
+                )
+            )
+
+    def _get_new_batch_prefill_inner(
+        self, running_batch: ScheduleBatch
+    ) -> NextBatchPlan:
         if not self.enable_plain_fallback:
             return self.get_coalesced_batch_prefill(running_batch)
         else:
@@ -3390,6 +3817,7 @@ class OmniScheduler(Generic[RequestDataT]):
         #
         # Upstream passes running_batch in and expects a NextBatchPlan back,
         # so the coalesce hold-off returns an empty plan rather than None.
+        # Both get_new_batch_prefill paths converge here after the upstream split.
         waiting = self.prefill_coalesce_waiting_requests(running_batch)
         if waiting is None:
             return self.align_mixed_prefill_plan(
