@@ -16,28 +16,41 @@ mb() {
 # 旧实现先 `git pull --rebase` 再 `git switch my-deploy`：pull 拉的是"当时所在的
 # 分支"，本地提交还会被 rebase 到新基线上。结果是本地提交不但留下来，SHA 也变了
 # ——部署机上因此长出过 origin 上不存在的提交。改为先取远端、再切分支、最后硬对齐。
-log "同步代码: 对齐到 origin/my-deploy (GitHub 慢时会停在这一步)"
-git fetch origin my-deploy
+#
+# AutoDL 的学术加速已停止维护, GitHub 直连常被掐断 TLS。直连失败时改走
+# ghproxy 镜像（AutoDL 官方推荐的三方资源）。两路都失败就停下, 不拿旧提交继续跑。
+GITHUB_MIRROR="https://ghproxy.net/https://github.com/ZQH123196/sglang-omni.git"
+log "同步代码: 对齐到 my-deploy (直连失败时走 ghproxy)"
+if ! git fetch origin my-deploy; then
+    log "origin 直连失败, 改走镜像: $GITHUB_MIRROR"
+    git fetch "$GITHUB_MIRROR" my-deploy || {
+        log "代码同步失败: origin 与 ghproxy 都不可达"
+        exit 1
+    }
+fi
 git switch my-deploy 2>/dev/null || git switch -c my-deploy --track origin/my-deploy
 
 # 丢弃前先记账：本地提交与未提交改动都该是零。有就说明有人违反了"只在本地改"，
 # 对齐会把它抹掉，至少让日志留下痕迹。
-local_commits=$(git rev-list --count origin/my-deploy..HEAD 2>/dev/null || echo 0)
+# 用 FETCH_HEAD 比对: 直连与镜像两条路的取回结果都落在它上面。
+local_commits=$(git rev-list --count FETCH_HEAD..HEAD 2>/dev/null || echo 0)
 if [ "$local_commits" != "0" ]; then
     log "警告: 部署机有 $local_commits 个本地提交, 将被丢弃:"
-    git log --oneline origin/my-deploy..HEAD | head -5
+    git log --oneline FETCH_HEAD..HEAD | head -5
 fi
 if [ -n "$(git status --porcelain)" ]; then
     log "警告: 部署机有未提交改动, 将被丢弃:"
     git status --short | head -5
 fi
-git reset --hard origin/my-deploy
+git reset --hard FETCH_HEAD
 log "代码同步完成, 当前提交: $(git rev-parse --short HEAD)"
 
 # --- 环境准备 ---
 # 强制优先加载系统自带的（更新的）C++ 基础库
 export LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
 export MyWorkDir="/root/autodl-tmp"
+# uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中。
+export UV_CACHE_DIR="$HOME/.cache/uv"
 
 # --- 模型本地化 ---
 # 网盘冷读只有 100-200 MB/s，24GB 权重加载要两分钟级；本地盘 2 GB/s，十几秒。
@@ -133,9 +146,10 @@ fi
 export MOSS_TTS_AUDIO_TOKENIZER="$MODEL_ROOT_DIR/$MODEL_SUBDIR/MOSS-Audio-Tokenizer"
 
 cd "$MyWorkDir/sglang-omni"
-# 依赖同步(清华镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
+# 依赖同步(华为云镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
+# 镜像地址换掉会让缓存键对不上, 全量重下; 统一一处改。
 log "同步依赖: uv sync"
-uv sync --index https://pypi.tuna.tsinghua.edu.cn/simple
+uv sync --index https://repo.huaweicloud.com/repository/pypi/simple
 source .venv/bin/activate
 
 # --- 按显存选择配置 ---
