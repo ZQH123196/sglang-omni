@@ -44,7 +44,6 @@ output.wav
 .DS_Store
 Thumbs.db
 .ruff_cache/
-uv.lock
 results/
 benchmarks/cache/
 .humanize/
