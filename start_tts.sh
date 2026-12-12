@@ -151,7 +151,9 @@ cd "$MyWorkDir/sglang-omni"
 # 依赖同步(华为云镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
 # 镜像地址换掉会让缓存键对不上, 全量重下; 统一一处改。
 log "同步依赖: uv sync"
-uv sync --index https://repo.huaweicloud.com/repository/pypi/simple
+# 用 --frozen: 版本完全按仓库里的 uv.lock。谁改了 pyproject 没跑 uv lock,
+# 启动会当场失败, 不会静默装出另一组版本, 缓存也就不会被悄悄换掉。
+uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple
 source .venv/bin/activate
 
 # --- 按显存选择配置 ---
