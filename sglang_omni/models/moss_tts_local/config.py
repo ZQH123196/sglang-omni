@@ -110,6 +110,7 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
             "Swahili",
             "Swedish",
             "Tagalog",
+            "Filipino",
             "Thai",
             "Turkish",
             "Vietnamese",

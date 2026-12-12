@@ -170,6 +170,36 @@ class MossTTSPipelineConfig(PipelineConfig):
         "MossTTSDelayWithCodec",
         "MossTTSDelayWithCodecModel",
     )
+    # 本项目补齐：模型卡声明支持 31 种语言，但上游默认的
+    # additional_speech_languages 为空，HTTP 校验只放行基础 10 种。
+    # 这里补到与模型卡一致；新增语言时同步 speech_budget.py 的
+    # SUPPORTED_LANGUAGES 与 SPEECH_RATE_PER_MIN，两处必须同批改。
+    additional_speech_languages: ClassVar[frozenset[str]] = frozenset(
+        {
+            "Cantonese",
+            "Arabic",
+            "Czech",
+            "Danish",
+            "Dutch",
+            "Finnish",
+            "Greek",
+            "Hebrew",
+            "Hindi",
+            "Hungarian",
+            "Macedonian",
+            "Malay",
+            "Persian (Farsi)",
+            "Polish",
+            "Romanian",
+            "Swahili",
+            "Swedish",
+            "Tagalog",
+            "Filipino",
+            "Thai",
+            "Turkish",
+            "Vietnamese",
+        }
+    )
 
     stage_config_types: ClassVar[dict[str, type[StageConfig]]] = {
         "preprocessing": MossTTSPreprocessingStageConfig,

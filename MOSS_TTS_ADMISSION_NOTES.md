@@ -20,10 +20,14 @@
 | Context 窗口过小 | 上游 `resolve_moss_tts_context_length()` 从模型 config.json 读取（Qwen3-8B=32768） | `hf_loading.py` | **已不需要** |
 | max_prefill_tokens 过小 | YAML 显式设 35000 | `moss_tts_prod.yaml` | 配置项，非代码 |
 | max_new_tokens 截断 | `MOSS_TTS_DEFAULT_MAX_NEW_TOKENS=35000` | `request_builders.py` | **自定义，必要** |
-| 不支持的语言进队列 | `speech_budget` 白名单在 preprocess 阶段抛 `UnsupportedLanguageError` | `request_builders.py` + `speech_budget.py` | **自定义，保留** |
+| 不支持的语言进队列 | 语言白名单只用于查语速，不是能力边界；已按模型全量 31 种补齐 | `request_builders.py` + `speech_budget.py` | **自定义，保留** |
 | 语速估算偏差 | `SpeechRateCalibrator` 按语言回喂实际帧数 | `speech_budget.py` | **自定义，保留** |
 | post_prefill 0s 音频 | ~~移除 `is_prefill_only` 早返回~~ → **已让位上游**，靠 `max_running_requests` 控并发 | `model_runner.py` | 已移除，见「同步记录」 |
 | 无准入控制 → KV 打爆 | 容量预留 + 语速标定 + `waiting_queue` 切分账本，**挂在 `get_new_batch_prefill` 开头** | `omni_scheduler.py` + `speech_budget.py` | **自定义，核心设计，保留** |
+
+> **语言白名单的唯一用途是查语速。** 它曾被误当成模型能力边界，只列 9 种，导致模型支持的语言被拒；
+> 2026-12-12 已按模型全量 31 种补齐。v1.5 的 HTTP 校验 `additional_speech_languages` 同批补齐。
+> 新增语言时，`SUPPORTED_LANGUAGES` 与 `SPEECH_RATE_PER_MIN` 必须同批加；它不是可选语言表。
 
 ## 自定义架构三层
 

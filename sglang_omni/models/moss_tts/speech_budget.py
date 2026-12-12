@@ -33,33 +33,90 @@ __all__ = (
     "theoretical_peak_limit",
 )
 
-# 语言白名单。请求文本主要字符不属于这些语言时,直接报"不支持语言"错误。
+# 这份语言列表是本项目自己加的，不是上游代码。
+# 唯一用途：给准入估算查语速；仅仅是为了把语言的语速用于计算。
+# 语言必须同时出现在 SPEECH_RATE_PER_MIN 里。
+# 它不是模型能力白名单，不是产品可选语言表，也不得用来限制可选语言。
+# 语言集合 = 模型支持的全部语言。新增语言时，两处必须同批加：
+#   1. SUPPORTED_LANGUAGES
+#   2. SPEECH_RATE_PER_MIN
+# 2026-12-12：此前只列 9 种，把“查语速的前置条件”误当成了“模型能力边界”，
+# 导致模型支持的语言被直接拒绝。现已按模型全量补齐。
 SUPPORTED_LANGUAGES: tuple[str, ...] = (
     "zh",
+    "yue",
+    "en",
+    "ar",
+    "cs",
+    "da",
+    "nl",
+    "fi",
+    "fr",
+    "de",
+    "el",
+    "he",
+    "hi",
+    "hu",
+    "it",
     "ja",
     "ko",
-    "vi",
-    "hi",
-    "ar",
+    "mk",
+    "ms",
+    "fa",
+    "pl",
+    "pt",
+    "ro",
+    "ru",
     "es",
-    "en",
-    "fr",
+    "sw",
+    "sv",
+    "fil",
+    "th",
+    "tr",
+    "vi",
 )
 
-# 各语言实际朗读语速(字符/分钟)。估算输出时长时乘 safety_factor() 覆盖波动。
-# 中文 350:TTS 实测略慢于普通朗读,300 偏保守导致 estimated_output 偏大、
-# 准入偏严、峰值卡 0.63;调至 350 让 estimated_output 降 ~14% 试 loosening。
-# 其余语言为典型朗读语速,上线后可用真实请求的"实际生成帧数"标定,只改这张表即可。
+# 各语言朗读语速（源文本字符/分钟）。只服务准入估算，不是模型能力表。
+# 字符口径 = len(text.strip())：拉丁语系含空格与标点，CJK 按字计。
+# 值偏小 = 估得慢 = 多预留 KV（安全）；值偏大 = 少预留（可能超卖）。
+# 取值说明：
+#   - zh 350：本模型 TTS 实测后调过（300 偏严，峰值卡 0.63）。
+#   - 旧值（en / ja / ko / ar / hi / es / fr / vi）：保留原值。en/ja/ko 与公开语速接近；
+#     ar/hi/es/fr/vi 偏保守，先不动，避免改变已上线语言的准入。
+#   - 新增 22 种：公开语速调研初值；运行期 SpeechRateCalibrator 会用真实生成帧数修正。
+# 没有实测时宁可取小值：准入多留一点，比 KV 超卖安全。
 SPEECH_RATE_PER_MIN: dict[str, float] = {
     "zh": 350.0,
+    "yue": 250.0,
+    "en": 800.0,
+    "ar": 220.0,
+    "cs": 820.0,
+    "da": 880.0,
+    "nl": 880.0,
+    "fi": 900.0,
+    "fr": 250.0,
+    "de": 950.0,
+    "el": 900.0,
+    "he": 750.0,
+    "hi": 200.0,
+    "hu": 950.0,
+    "it": 950.0,
     "ja": 300.0,
     "ko": 280.0,
-    "vi": 200.0,
-    "hi": 200.0,
-    "ar": 220.0,
+    "mk": 820.0,
+    "ms": 880.0,
+    "fa": 800.0,
+    "pl": 850.0,
+    "pt": 920.0,
+    "ro": 930.0,
+    "ru": 850.0,
     "es": 250.0,
-    "fr": 250.0,
-    "en": 800.0,
+    "sw": 900.0,
+    "sv": 870.0,
+    "fil": 880.0,
+    "th": 800.0,
+    "tr": 900.0,
+    "vi": 200.0,
 }
 
 # MOSS-TTS codec 帧率:1 小时音频 ≈ 4.5 万帧。
@@ -88,19 +145,45 @@ class UnsupportedLanguageError(ValueError):
     """请求文本不属于支持的语言白名单(不支持语言报错反馈)。"""
 
 
-# 显式语言参数的别名表:调用方传 language 时,先经这里归一化。
-# 覆盖语言代码、常见英文名与中文名;未收录的写法则报"不支持语言"。
+# 显式语言参数的别名表：调用方传 language 时先归一化。
+# 这是本项目自己加的归一化表；未收录的写法会报“不支持语言”。
+# 新增语言时，这里同步补英文名、语言码与常用中文名。
 _LANGUAGE_ALIASES: dict[str, str] = {
     "zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "chinese": "zh", "中文": "zh",
     "汉语": "zh", "普通话": "zh",
+    "yue": "yue", "yue-hant": "yue", "yue-hant-hk": "yue",
+    "cantonese": "yue", "粤语": "yue", "粵語": "yue",
+    "en": "en", "en-us": "en", "en-gb": "en", "english": "en", "英语": "en", "英語": "en",
+    "ar": "ar", "ar-sa": "ar", "arabic": "ar", "阿拉伯语": "ar", "عربي": "ar",
+    "cs": "cs", "cs-cz": "cs", "czech": "cs", "捷克语": "cs",
+    "da": "da", "da-dk": "da", "danish": "da", "丹麦语": "da",
+    "nl": "nl", "nl-nl": "nl", "dutch": "nl", "荷兰语": "nl",
+    "fi": "fi", "fi-fi": "fi", "finnish": "fi", "芬兰语": "fi",
+    "fr": "fr", "fr-fr": "fr", "french": "fr", "法语": "fr",
+    "de": "de", "de-de": "de", "german": "de", "德语": "de",
+    "el": "el", "el-gr": "el", "greek": "el", "希腊语": "el",
+    "he": "he", "he-il": "he", "hebrew": "he", "希伯来语": "he",
+    "hi": "hi", "hi-in": "hi", "hindi": "hi", "印地语": "hi", "印地文": "hi",
+    "hu": "hu", "hu-hu": "hu", "hungarian": "hu", "匈牙利语": "hu",
+    "it": "it", "it-it": "it", "italian": "it", "意大利语": "it",
     "ja": "ja", "jp": "ja", "japanese": "ja", "日语": "ja", "日本语": "ja",
     "ko": "ko", "kr": "ko", "korean": "ko", "韩语": "ko", "한국어": "ko",
-    "vi": "vi", "vn": "vi", "vietnamese": "vi", "越南语": "vi",
-    "hi": "hi", "hindi": "hi", "印地语": "hi", "印地文": "hi",
-    "ar": "ar", "arabic": "ar", "阿拉伯语": "ar", "عربي": "ar",
-    "es": "es", "es-es": "es", "es-mx": "es", "spanish": "es", "西班牙语": "es",
-    "en": "en", "en-us": "en", "en-gb": "en", "english": "en", "英语": "en",
-    "fr": "fr", "fr-fr": "fr", "french": "fr", "法语": "fr",
+    "mk": "mk", "mk-mk": "mk", "macedonian": "mk", "马其顿语": "mk",
+    "ms": "ms", "ms-my": "ms", "malay": "ms", "马来语": "ms",
+    "fa": "fa", "fa-ir": "fa", "persian": "fa", "persian (farsi)": "fa",
+    "farsi": "fa", "波斯语": "fa",
+    "pl": "pl", "pl-pl": "pl", "polish": "pl", "波兰语": "pl",
+    "pt": "pt", "pt-br": "pt", "pt-pt": "pt", "portuguese": "pt", "葡萄牙语": "pt",
+    "ro": "ro", "ro-ro": "ro", "romanian": "ro", "罗马尼亚语": "ro",
+    "ru": "ru", "ru-ru": "ru", "russian": "ru", "俄语": "ru",
+    "es": "es", "es-es": "es", "es-mx": "es", "es-us": "es", "spanish": "es", "西班牙语": "es",
+    "sw": "sw", "sw-ke": "sw", "swahili": "sw", "斯瓦希里语": "sw",
+    "sv": "sv", "sv-se": "sv", "swedish": "sv", "瑞典语": "sv",
+    "fil": "fil", "fil-ph": "fil", "tl": "fil", "tagalog": "fil",
+    "filipino": "fil", "菲律宾语": "fil",
+    "th": "th", "th-th": "th", "thai": "th", "泰语": "th",
+    "tr": "tr", "tr-tr": "tr", "turkish": "tr", "土耳其语": "tr",
+    "vi": "vi", "vi-vn": "vi", "vietnamese": "vi", "越南语": "vi",
 }
 
 
