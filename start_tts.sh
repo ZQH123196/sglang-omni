@@ -51,6 +51,8 @@ export LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libstdc++.so.6${LD_PRELOAD:+:$LD_PR
 export MyWorkDir="/root/autodl-tmp"
 # uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中。
 export UV_CACHE_DIR="$HOME/.cache/uv"
+# 缓存与 venv 分处系统盘与数据盘, 硬链接跨不过去, 明确用复制模式。
+export UV_LINK_MODE=copy
 
 # --- 模型本地化 ---
 # 网盘冷读只有 100-200 MB/s，24GB 权重加载要两分钟级；本地盘 2 GB/s，十几秒。
