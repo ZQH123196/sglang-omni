@@ -166,6 +166,11 @@ environments = [
 override-dependencies = [
     "protobuf>=6.33.5,<7.0.0; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "protobuf>=7.35.1,<8.0.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    # 部署层补丁（2026-12-13）：flashinfer_python 0.7.4 要求
+    # nvidia-cudnn-frontend>=1.32.0，而 firered-tts3 extra 钉死 ==1.28.0。
+    # 两者不可同时满足，uv lock 必然失败。生产不跑 FireredTTS3，
+    # 这里抬到满足 flashinfer 的版本。上游修好后删除此行。
+    "nvidia-cudnn-frontend>=1.32.0",
 ]
 
 [tool.pytest.ini_options]
