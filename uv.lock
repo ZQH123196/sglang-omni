@@ -12,6 +12,7 @@ supported-markers = [
 
 [manifest]
 overrides = [
+    { name = "humming-kernels", extras = ["cu13"], specifier = "==0.1.20" },
     { name = "nvidia-cudnn-frontend", specifier = ">=1.32.0" },
     { name = "protobuf", marker = "platform_machine != 'arm64' or sys_platform != 'darwin'", specifier = ">=6.33.5,<7.0.0" },
     { name = "protobuf", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=7.35.1,<8.0.0" },
@@ -713,6 +714,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+cccl = [
+    { name = "nvidia-cuda-cccl", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+]
 cublas = [
     { name = "nvidia-cublas", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
     { name = "nvidia-cuda-nvrtc", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
@@ -742,6 +746,12 @@ cusolver = [
 cusparse = [
     { name = "nvidia-cusparse", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
     { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+]
+nvcc = [
+    { name = "nvidia-cuda-crt", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-cuda-nvcc", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-cuda-runtime", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-nvvm", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 nvjitlink = [
     { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
@@ -1508,7 +1518,7 @@ hf-xet = [
 
 [[package]]
 name = "humming-kernels"
-version = "0.1.18"
+version = "0.1.20"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
 dependencies = [
     { name = "cuda-bindings" },
@@ -1520,18 +1530,16 @@ dependencies = [
     { name = "tqdm" },
     { name = "triton" },
 ]
-sdist = { url = "https://repo.huaweicloud.com/repository/pypi/packages/0b/95/757c2a5dc369577f2e7a2d0922688041b95f7a89a2a6ccca058be8687aa9/humming_kernels-0.1.18.tar.gz", hash = "sha256:be9ec9c6531477019ba158b6e0d835e774386921d8c4e3b35c7e4daa5b7c7b74" }
+sdist = { url = "https://repo.huaweicloud.com/repository/pypi/packages/62/bc/79507555b8a55e11b0b56fe83c91d7a2aaa9912bd4949ab45d0731abfdb1/humming_kernels-0.1.20.tar.gz", hash = "sha256:40c1fc66609bef617dc09ff8b9e32bde08db1c58f85a0e97a604f8995b5f838b" }
 wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/41/02/2035cc73b78ff2c6e29958a585858dc3932fe46b34d014e19e86a3db717c/humming_kernels-0.1.18-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3d291339f8e8d8903df4f5005ba263c213a3cd4f233508d8e01c6ea64a40a107" },
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/c4/5d/692bb0ac2d62dc5bbaf291f9ac5da125334ba6a6647709b6021822a6a48e/humming_kernels-0.1.18-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:3eee5f7365457708a8962c852a4c797d99439a450dfe16fee47cc39664d080d4" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/07/11/1d3961268098460ea32685ab687bdac1b6bbf681a488b82ef5a5098d872b/humming_kernels-0.1.20-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:1c7ecbeacb8f449136140a7fea68be06f2e5ce083e52de6b2e37e91158c3eee3" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/53/b5/19eaeed76d26248b8fe9276d2f9a4346e250fd7d2cfb0784ae4929d7efcc/humming_kernels-0.1.20-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d4747cae223f81bb8d18bee766a5f41e67484a65bd665534fdbc8dc7adabd7c1" },
 ]
 
 [package.optional-dependencies]
 cu13 = [
-    { name = "nvidia-cuda-cccl" },
-    { name = "nvidia-cuda-nvcc" },
-    { name = "nvidia-cuda-nvrtc" },
-    { name = "nvidia-cuda-runtime" },
+    { name = "cuda-toolkit", extra = ["cccl", "cudart", "nvcc", "nvrtc"] },
+    { name = "torch" },
 ]
 
 [[package]]
@@ -2730,20 +2738,20 @@ wheels = [
 
 [[package]]
 name = "nvidia-cuda-cccl"
-version = "13.3.5.0.6"
+version = "13.0.85"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
 wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/81/dc/9a056ef9bd05c55ddaed3afce160702e4ce8303b9ec1b38066044c18dcd2/nvidia_cuda_cccl-13.3.5.0.6-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6f30b8076b3e69951c459c94ae190bde51924b320076ebaec376d36848b4c76e" },
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/a7/7e/4aa67cca14e0558b5a151a692f5ffe609930cdfc20d16c7a584de68424d4/nvidia_cuda_cccl-13.3.5.0.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d5230098fa2df5021e1a00c0c4eee41797671a91119d31e892463e5ccf3ee326" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/27/cf/b667064e446ad359eca302fc8ef3784393c9aba6606c2e74dd9b695f114a/nvidia_cuda_cccl-13.0.85-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6f0203e29fed809ee2b7fe9b1344df66ecab990c37d6a2e0e189b26d6c97ed7c" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/ab/fb/0384bb2129bed6b1b39f8e44471c615ab5ab29b7e55817538a1d390d8f84/nvidia_cuda_cccl-13.0.85-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e0da7ad981f3a8aff08241b5bfc1af868742a63e2762f53a5171c492ef242649" },
 ]
 
 [[package]]
 name = "nvidia-cuda-crt"
-version = "13.5.79"
+version = "13.0.88"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
 wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/d7/96/97dafd9bcd88a84c87a74864c680341df12bf754ea6e99ea55053fe93eb3/nvidia_cuda_crt-13.5.79-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:48b30da5298f3f937e6b889397d1f2d2755af2eefedfb8550eab02b35da97056" },
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/d6/eb/db40d4c8f8c0fa60a142cbfaafee650ca2bdc714e7bce065d60dabfcea49/nvidia_cuda_crt-13.5.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3f0bb34086652b99925eba59087b095fd10d5f9569c25bcb73e666ba4ebebb94" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/49/b9/2cb230193e1570221eee8c9739f965bb4874bad44ee4c3373a5860d24c90/nvidia_cuda_crt-13.0.88-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ee2ea2a97073e02ee62bb27841f437332be2c248e3eac013df07997ada39c003" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/05/69/a1ec4d9f0747d85964206feb47bf359f48a2d6af74c0add8abba6efe3dda/nvidia_cuda_crt-13.0.88-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2c8043c7c9e02492716426e9919fc78d2c5b3b2a7a768a88e952676b08aa55a4" },
 ]
 
 [[package]]
@@ -2757,7 +2765,7 @@ wheels = [
 
 [[package]]
 name = "nvidia-cuda-nvcc"
-version = "13.5.79"
+version = "13.0.88"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
 dependencies = [
     { name = "nvidia-cuda-crt" },
@@ -2765,8 +2773,8 @@ dependencies = [
     { name = "nvidia-nvvm" },
 ]
 wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/04/c7/c61dd1cf982b3e2b35377ca3f0af5981684c08fc55c7628bd20a06ea3ffa/nvidia_cuda_nvcc-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:076e24caf034a5d4ccb55246047f60aa2ed66cd3af374b82b3fc5a6247ddf3ad" },
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/55/97/39198bb2c2fa7112bd27fd626706afe1de0814101930ad8a34e751226be9/nvidia_cuda_nvcc-13.5.79-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:bf39b7d008e2de2c5f391a4e6a74cba6fe6272c6e393414408e71f1ad2bbe270" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/9f/06/996d5cdc5ea45fb4a6111a1be4f0caf6556c0cb1bf9684a7252d8771797a/nvidia_cuda_nvcc-13.0.88-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c7ff28f86a24effdc6c034fa15230c549a273e4771b10a7fec14996f8cf3307f" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/71/8b/a546c12881fffeba927d810598987df25d74b8b241788c7db8dfc93b0173/nvidia_cuda_nvcc-13.0.88-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:56fe502eb77625a12f25172caa3cdddb4e4c8ba2c8c17dba44b164761b380f03" },
 ]
 
 [[package]]
@@ -3015,11 +3023,11 @@ wheels = [
 
 [[package]]
 name = "nvidia-nvvm"
-version = "13.5.79"
+version = "13.0.88"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
 wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/bb/4c/89a7e55be0f64b7895087bf910b95be32901eb1e6e0a77f0ec7e18504155/nvidia_nvvm-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:6344a46b0d656b8a895ccce0e6e8d0d367b323dccaa6d8c3b0018d6d06c7caa9" },
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/5f/5b/d329d784da23e64a1da068ec86467b7bb58da6e69ff32cd2f6aa2bac4a0b/nvidia_nvvm-13.5.79-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0c4a398bf0b3e91d9c728b5c0ad9cafd038fbf32c31a8a2805645199893fbd5e" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/15/b0/ee41e6d1108d959b5097163e7190c2d0f7857dea75606ce358f0275891b4/nvidia_nvvm-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:c5f41ffeb6466944a026dfa5317d7d85355c119bbec279205d22f1869d1054e0" },
+    { url = "https://repo.huaweicloud.com/repository/pypi/packages/a4/bd/fc52fbf7214391909d6d2b3a825fd0902ebf7fbc56227dd9c9277e8e263b/nvidia_nvvm-13.0.88-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c4376a291d72d22a315d9d2f69bdae8f8cd83a627f75bad395cee49a0fe65dc1" },
 ]
 
 [[package]]

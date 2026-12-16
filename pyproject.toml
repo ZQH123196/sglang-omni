@@ -171,6 +171,11 @@ override-dependencies = [
     # 两者不可同时满足，uv lock 必然失败。生产不跑 FireredTTS3，
     # 这里抬到满足 flashinfer 的版本。上游修好后删除此行。
     "nvidia-cudnn-frontend>=1.32.0",
+    # 部署层补丁（2026-12-17）：humming-kernels 0.1.18 的 cu13 extra 未约束
+    # nvidia-cuda-nvcc/cccl，会解析出 13.5 编译器与 CUDA 13.0 头混装，
+    # 导致 FlashInfer 0.7.4 首次 JIT 报 CUDA compiler/headers incompatible。
+    # 0.1.20 改为跟随 cuda-toolkit 13.0；上游修复/升级后可删除此行。
+    "humming-kernels[cu13]==0.1.20",
 ]
 
 [tool.pytest.ini_options]
