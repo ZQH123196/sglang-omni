@@ -55,8 +55,9 @@ export UV_CACHE_DIR="$HOME/.cache/uv"
 export UV_LINK_MODE=copy
 
 # --- 模型本地化 ---
-# 网盘冷读只有 100-200 MB/s，24GB 权重加载要两分钟级；本地盘 2 GB/s，十几秒。
-# 本地副本由脚本托管：仅当网盘文件清单(路径+大小)变化时才重新同步，勿手工修改。
+# 网盘只作为同步复制源，本地盘是运行时唯一模型来源。
+# 本地副本由脚本托管：网盘文件清单(路径+大小)变化时删除旧副本并全量复制，勿手工修改；
+# 任何同步/复制/校验失败都直接退出，禁止回退网盘加载。
 REMOTE_MODEL_ROOT="/root/autodl-fs/models"
 LOCAL_MODEL_ROOT="$MyWorkDir/models"
 MODEL_SUBDIR="OpenMOSS-Team"
@@ -97,53 +98,66 @@ if [ ! -d "$REMOTE_MODELS" ]; then
 fi
 
 log "扫描网盘模型清单: $REMOTE_MODELS"
-( cd "$REMOTE_MODELS" && find . -type f -printf '%s\t%P\n' ) > "$MODEL_LIST"
+if ! ( cd "$REMOTE_MODELS" && find . -type f -printf '%s\t%P\n' ) > "$MODEL_LIST"; then
+    log "错误: 无法读取网盘模型清单 $REMOTE_MODELS"
+    exit 1
+fi
 REMOTE_SIGNATURE=$(signature_from_scan < "$MODEL_LIST")
 FILE_COUNT=$(wc -l < "$MODEL_LIST" | tr -d ' ')
 TOTAL_BYTES=$(awk -F'\t' '{ s += $1 } END { printf "%.0f", s }' "$MODEL_LIST")
+if [ -z "$REMOTE_SIGNATURE" ] || [ "$FILE_COUNT" -eq 0 ]; then
+    log "错误: 网盘模型清单为空或不可读 $REMOTE_MODELS"
+    exit 1
+fi
 log "清单扫描完成: $FILE_COUNT 个文件, 共 $(mb "$TOTAL_BYTES")"
 
-USE_LOCAL_MODELS=false
-if [ -f "$SYNC_MARKER" ] && [ "$(cat "$SYNC_MARKER")" = "$REMOTE_SIGNATURE" ]; then
-    USE_LOCAL_MODELS=true
+if [ -f "$SYNC_MARKER" ] && [ "$(cat "$SYNC_MARKER")" = "$REMOTE_SIGNATURE" ] \
+    && [ -d "$LOCAL_MODELS" ] && [ "$(manifest_of "$LOCAL_MODELS")" = "$REMOTE_SIGNATURE" ]; then
     log "本地副本与网盘清单一致, 跳过同步"
-elif [ -d "$LOCAL_MODELS" ] && [ "$(manifest_of "$LOCAL_MODELS")" = "$REMOTE_SIGNATURE" ]; then
-    printf '%s\n' "$REMOTE_SIGNATURE" > "$SYNC_MARKER"
-    USE_LOCAL_MODELS=true
-    log "本地副本已是最新, 补写同步标记"
 else
+    log "本地模型副本缺失或与网盘清单不一致, 删除旧副本后全量复制"
+    rm -rf "$LOCAL_MODELS"
+    rm -f "$SYNC_MARKER"
     mkdir -p "$LOCAL_MODEL_ROOT"
-    AVAIL_BYTES=$(df --output=avail -B1 "$LOCAL_MODEL_ROOT" | tail -n 1)
-    if [ "$TOTAL_BYTES" -ge "$AVAIL_BYTES" ]; then
-        log "本地盘空间不足, 跳过同步: 需要 $(mb "$TOTAL_BYTES"), 可用 $(mb "$AVAIL_BYTES")"
-    else
-        log "开始并行复制: $FILE_COUNT 个文件, $(mb "$TOTAL_BYTES"), 并行度 $COPY_PARALLEL"
-        export REMOTE_MODELS LOCAL_MODELS
-        export -f mb copy_one
-        rm -f "$SYNC_MARKER"
-        rm -rf "$LOCAL_MODELS"
-        mkdir -p "$LOCAL_MODELS"
-        COPY_BEGIN=$(date +%s)
-        sort -t$'\t' -k1,1 -rn "$MODEL_LIST" |
-            xargs -d '\n' -P "$COPY_PARALLEL" -I{} bash -c 'copy_one "$1"' _ {}
-        COPY_SECONDS=$(( $(date +%s) - COPY_BEGIN ))
-        if [ "$(manifest_of "$LOCAL_MODELS")" = "$REMOTE_SIGNATURE" ]; then
-            printf '%s\n' "$REMOTE_SIGNATURE" > "$SYNC_MARKER"
-            USE_LOCAL_MODELS=true
-            log "复制完成: 用时 ${COPY_SECONDS}s, 平均 $(awk -v b="$TOTAL_BYTES" -v s="$COPY_SECONDS" 'BEGIN { printf "%.1f", (s > 0) ? b / s / 1e6 : 0 }') MB/s, 校验通过"
-        else
-            log "模型同步校验失败, 本次回退网盘"
-        fi
+    if ! AVAIL_BYTES=$(df --output=avail -B1 "$LOCAL_MODEL_ROOT" | tail -n 1); then
+        log "错误: 无法读取本地盘可用空间 $LOCAL_MODEL_ROOT"
+        exit 1
     fi
+    case "$AVAIL_BYTES" in
+        ''|*[!0-9]*)
+            log "错误: 本地盘可用空间解析失败: $AVAIL_BYTES"
+            exit 1
+            ;;
+    esac
+    if [ "$TOTAL_BYTES" -ge "$AVAIL_BYTES" ]; then
+        log "错误: 本地盘空间不足: 需要 $(mb "$TOTAL_BYTES"), 删除旧副本后可用 $(mb "$AVAIL_BYTES")"
+        exit 1
+    fi
+    mkdir -p "$LOCAL_MODELS"
+    log "开始并行复制: $FILE_COUNT 个文件, $(mb "$TOTAL_BYTES"), 并行度 $COPY_PARALLEL"
+    export REMOTE_MODELS LOCAL_MODELS
+    export -f mb copy_one
+    COPY_BEGIN=$(date +%s)
+    if ! sort -t$'\t' -k1,1 -rn "$MODEL_LIST" |
+        xargs -d '\n' -P "$COPY_PARALLEL" -I{} bash -c 'copy_one "$1"' _ {}; then
+        log "错误: 本地模型复制失败, 不启动服务"
+        exit 1
+    fi
+    COPY_SECONDS=$(( $(date +%s) - COPY_BEGIN ))
+    if [ "$(manifest_of "$LOCAL_MODELS")" != "$REMOTE_SIGNATURE" ]; then
+        log "错误: 本地模型清单校验失败, 不启动服务"
+        exit 1
+    fi
+    if ! printf '%s\n' "$REMOTE_SIGNATURE" > "$SYNC_MARKER"; then
+        log "错误: 写入同步标记失败 $SYNC_MARKER"
+        exit 1
+    fi
+    log "复制完成: 用时 ${COPY_SECONDS}s, 平均 $(awk -v b="$TOTAL_BYTES" -v s="$COPY_SECONDS" 'BEGIN { printf "%.1f", (s > 0) ? b / s / 1e6 : 0 }') MB/s, 校验通过"
 fi
 
-if [ "$USE_LOCAL_MODELS" = true ]; then
-    export MODEL_ROOT_DIR="$LOCAL_MODEL_ROOT"
-    log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR/$MODEL_SUBDIR)"
-else
-    export MODEL_ROOT_DIR="$REMOTE_MODEL_ROOT"
-    log "==> 模型来源: 网盘 ($MODEL_ROOT_DIR/$MODEL_SUBDIR) [本地副本不可用, 加载慢 2-3 分钟]"
-fi
+# 运行时只允许从本地盘加载模型；网盘仅作为同步复制源。
+export MODEL_ROOT_DIR="$LOCAL_MODEL_ROOT"
+log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR/$MODEL_SUBDIR)"
 # vocoder tokenizer 跟随模型来源目录，免去运行时连 HF Hub 下载。
 export MOSS_TTS_AUDIO_TOKENIZER="$MODEL_ROOT_DIR/$MODEL_SUBDIR/MOSS-Audio-Tokenizer"
 
