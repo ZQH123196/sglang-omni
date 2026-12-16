@@ -56,8 +56,11 @@ export UV_LINK_MODE=copy
 
 # --- 模型本地化 ---
 # 网盘只作为同步复制源，本地盘是运行时唯一模型来源。
-# 本地副本由脚本托管：网盘文件清单(路径+大小)变化时删除旧副本并全量复制，勿手工修改；
-# 任何同步/复制/校验失败都直接退出，禁止回退网盘加载。
+# 只校验/同步/加载本次 TTS 实际使用的两个精确目录：
+#   OpenMOSS-Team/Moss-TTS-v1.5（model_path）
+#   OpenMOSS-Team/MOSS-Audio-Tokenizer（MOSS_TTS_AUDIO_TOKENIZER）
+# 禁止扫描/操作 OpenMOSS-Team 父目录或其他模型目录；
+# 任何缺失/不一致先删除本地对应目录再全量复制；复制/校验/空间/清单失败直接退出，禁止回退网盘加载。
 REMOTE_MODEL_ROOT="/root/autodl-fs/models"
 LOCAL_MODEL_ROOT="$MyWorkDir/models"
 MODEL_SUBDIR="OpenMOSS-Team"
@@ -65,25 +68,21 @@ REMOTE_MODELS="$REMOTE_MODEL_ROOT/$MODEL_SUBDIR"
 LOCAL_MODELS="$LOCAL_MODEL_ROOT/$MODEL_SUBDIR"
 SYNC_MARKER="$LOCAL_MODEL_ROOT/.sync_manifest"
 COPY_PARALLEL="${COPY_PARALLEL:-8}"
-
-MODEL_LIST=$(mktemp)
-trap 'rm -f "$MODEL_LIST"' EXIT
+TTS_MODEL_DIR="Moss-TTS-v1.5"
+AUDIO_TOKENIZER_DIR="MOSS-Audio-Tokenizer"
+MODEL_DIRS=("$TTS_MODEL_DIR" "$AUDIO_TOKENIZER_DIR")
 
 manifest_of() {
     find "$1" -type f -printf '%P %s\n' | sort | md5sum | cut -d' ' -f1
 }
 
-signature_from_scan() {
-    awk -F'\t' '{ print $2 " " $1 }' | sort | md5sum | cut -d' ' -f1
-}
-
 copy_one() {
-    local entry="$1" size rel begin seconds
+    local src_dir="$1" dst_dir="$2" entry="$3" size rel begin seconds
     size=${entry%%$'\t'*}
     rel=${entry#*$'\t'}
     begin=$(date +%s)
     printf '[%s] 开始 %s (%s)\n' "$(date '+%H:%M:%S')" "$rel" "$(mb "$size")"
-    if install -D -p "$REMOTE_MODELS/$rel" "$LOCAL_MODELS/$rel"; then
+    if install -D -p "$src_dir/$rel" "$dst_dir/$rel"; then
         seconds=$(( $(date +%s) - begin ))
         printf '[%s] 完成 %s (用时 %ds)\n' "$(date '+%H:%M:%S')" "$rel" "$seconds"
     else
@@ -92,33 +91,60 @@ copy_one() {
     fi
 }
 
-if [ ! -d "$REMOTE_MODELS" ]; then
-    log "错误: 找不到模型源目录 $REMOTE_MODELS"
-    exit 1
-fi
+declare -A REMOTE_SIGS=()
+declare -A REMOTE_COUNTS=()
+declare -A REMOTE_BYTES=()
+for dir in "${MODEL_DIRS[@]}"; do
+    remote_dir="$REMOTE_MODELS/$dir"
+    if [ ! -d "$remote_dir" ] || [ ! -r "$remote_dir" ]; then
+        log "错误: 找不到或无法读取模型源目录 $remote_dir"
+        exit 1
+    fi
+    count=$(find "$remote_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$count" -eq 0 ]; then
+        log "错误: 模型源目录为空或清单不可读 $remote_dir"
+        exit 1
+    fi
+    bytes=$(find "$remote_dir" -type f -printf '%s\n' | awk '{ s += $1 } END { printf "%.0f", s }')
+    sig=$(manifest_of "$remote_dir")
+    if [ -z "$sig" ] || [ -z "$bytes" ]; then
+        log "错误: 无法计算模型源目录清单 $remote_dir"
+        exit 1
+    fi
+    REMOTE_SIGS["$dir"]="$sig"
+    REMOTE_COUNTS["$dir"]="$count"
+    REMOTE_BYTES["$dir"]="$bytes"
+    log "精确目录清单: $dir ($count 个文件, $(mb "$bytes"))"
+done
+COMBINED_SIG=$(printf '%s %s\n' "$TTS_MODEL_DIR" "${REMOTE_SIGS[$TTS_MODEL_DIR]}" "$AUDIO_TOKENIZER_DIR" "${REMOTE_SIGS[$AUDIO_TOKENIZER_DIR]}" | sort | md5sum | cut -d' ' -f1)
 
-log "扫描网盘模型清单: $REMOTE_MODELS"
-if ! ( cd "$REMOTE_MODELS" && find . -type f -printf '%s\t%P\n' ) > "$MODEL_LIST"; then
-    log "错误: 无法读取网盘模型清单 $REMOTE_MODELS"
-    exit 1
+MARKER_OK=0
+if [ -f "$SYNC_MARKER" ] && [ "$(cat "$SYNC_MARKER")" = "$COMBINED_SIG" ]; then
+    MARKER_OK=1
 fi
-REMOTE_SIGNATURE=$(signature_from_scan < "$MODEL_LIST")
-FILE_COUNT=$(wc -l < "$MODEL_LIST" | tr -d ' ')
-TOTAL_BYTES=$(awk -F'\t' '{ s += $1 } END { printf "%.0f", s }' "$MODEL_LIST")
-if [ -z "$REMOTE_SIGNATURE" ] || [ "$FILE_COUNT" -eq 0 ]; then
-    log "错误: 网盘模型清单为空或不可读 $REMOTE_MODELS"
-    exit 1
-fi
-log "清单扫描完成: $FILE_COUNT 个文件, 共 $(mb "$TOTAL_BYTES")"
+SYNC_DIRS=()
+SYNC_BYTES=0
+for dir in "${MODEL_DIRS[@]}"; do
+    local_dir="$LOCAL_MODELS/$dir"
+    if [ "$MARKER_OK" = "1" ] && [ -d "$local_dir" ] \
+        && [ "$(manifest_of "$local_dir")" = "${REMOTE_SIGS[$dir]}" ]; then
+        log "本地目录与网盘清单一致, 跳过同步: $dir"
+    else
+        log "本地目录缺失或与网盘清单/同步标记不一致: $dir"
+        SYNC_DIRS+=("$dir")
+        SYNC_BYTES=$(( SYNC_BYTES + REMOTE_BYTES["$dir"] ))
+    fi
+done
 
-if [ -f "$SYNC_MARKER" ] && [ "$(cat "$SYNC_MARKER")" = "$REMOTE_SIGNATURE" ] \
-    && [ -d "$LOCAL_MODELS" ] && [ "$(manifest_of "$LOCAL_MODELS")" = "$REMOTE_SIGNATURE" ]; then
-    log "本地副本与网盘清单一致, 跳过同步"
+if [ "${#SYNC_DIRS[@]}" -eq 0 ]; then
+    log "本地两个模型目录与网盘清单一致, 跳过同步"
 else
-    log "本地模型副本缺失或与网盘清单不一致, 删除旧副本后全量复制"
-    rm -rf "$LOCAL_MODELS"
+    for dir in "${SYNC_DIRS[@]}"; do
+        log "删除旧本地目录并准备全量复制: $dir"
+        rm -rf "${LOCAL_MODELS:?}/$dir"
+    done
     rm -f "$SYNC_MARKER"
-    mkdir -p "$LOCAL_MODEL_ROOT"
+    mkdir -p "$LOCAL_MODEL_ROOT" "$LOCAL_MODELS"
     if ! AVAIL_BYTES=$(df --output=avail -B1 "$LOCAL_MODEL_ROOT" | tail -n 1); then
         log "错误: 无法读取本地盘可用空间 $LOCAL_MODEL_ROOT"
         exit 1
@@ -129,37 +155,47 @@ else
             exit 1
             ;;
     esac
-    if [ "$TOTAL_BYTES" -ge "$AVAIL_BYTES" ]; then
-        log "错误: 本地盘空间不足: 需要 $(mb "$TOTAL_BYTES"), 删除旧副本后可用 $(mb "$AVAIL_BYTES")"
+    if [ "$SYNC_BYTES" -ge "$AVAIL_BYTES" ]; then
+        log "错误: 本地盘空间不足: 需要 $(mb "$SYNC_BYTES"), 删除旧副本后可用 $(mb "$AVAIL_BYTES")"
         exit 1
     fi
-    mkdir -p "$LOCAL_MODELS"
-    log "开始并行复制: $FILE_COUNT 个文件, $(mb "$TOTAL_BYTES"), 并行度 $COPY_PARALLEL"
-    export REMOTE_MODELS LOCAL_MODELS
     export -f mb copy_one
     COPY_BEGIN=$(date +%s)
-    if ! sort -t$'\t' -k1,1 -rn "$MODEL_LIST" |
-        xargs -d '\n' -P "$COPY_PARALLEL" -I{} bash -c 'copy_one "$1"' _ {}; then
-        log "错误: 本地模型复制失败, 不启动服务"
-        exit 1
-    fi
+    for dir in "${SYNC_DIRS[@]}"; do
+        remote_dir="$REMOTE_MODELS/$dir"
+        local_dir="$LOCAL_MODELS/$dir"
+        mkdir -p "$local_dir"
+        log "开始并行复制: $dir ($(mb "${REMOTE_BYTES[$dir]}"), 并行度 $COPY_PARALLEL)"
+        if ! find "$remote_dir" -type f -printf '%s\t%P\n' | sort -t$'\t' -k1,1 -rn |
+            xargs -d '\n' -P "$COPY_PARALLEL" -I{} bash -c 'copy_one "$1" "$2" "$3"' _ "$remote_dir" "$local_dir" {}; then
+            log "错误: 本地模型复制失败: $dir, 不启动服务"
+            exit 1
+        fi
+        if [ "$(manifest_of "$local_dir")" != "${REMOTE_SIGS[$dir]}" ]; then
+            log "错误: 本地模型清单校验失败: $dir, 不启动服务"
+            exit 1
+        fi
+    done
     COPY_SECONDS=$(( $(date +%s) - COPY_BEGIN ))
-    if [ "$(manifest_of "$LOCAL_MODELS")" != "$REMOTE_SIGNATURE" ]; then
-        log "错误: 本地模型清单校验失败, 不启动服务"
-        exit 1
-    fi
-    if ! printf '%s\n' "$REMOTE_SIGNATURE" > "$SYNC_MARKER"; then
+    for dir in "${MODEL_DIRS[@]}"; do
+        local_dir="$LOCAL_MODELS/$dir"
+        if [ ! -d "$local_dir" ] || [ "$(manifest_of "$local_dir")" != "${REMOTE_SIGS[$dir]}" ]; then
+            log "错误: 本地模型清单校验失败: $dir, 不启动服务"
+            exit 1
+        fi
+    done
+    if ! printf '%s\n' "$COMBINED_SIG" > "$SYNC_MARKER"; then
         log "错误: 写入同步标记失败 $SYNC_MARKER"
         exit 1
     fi
-    log "复制完成: 用时 ${COPY_SECONDS}s, 平均 $(awk -v b="$TOTAL_BYTES" -v s="$COPY_SECONDS" 'BEGIN { printf "%.1f", (s > 0) ? b / s / 1e6 : 0 }') MB/s, 校验通过"
+    log "复制完成: 用时 ${COPY_SECONDS}s, 平均 $(awk -v b="$SYNC_BYTES" -v s="$COPY_SECONDS" 'BEGIN { printf "%.1f", (s > 0) ? b / s / 1e6 : 0 }') MB/s, 校验通过"
 fi
 
-# 运行时只允许从本地盘加载模型；网盘仅作为同步复制源。
+# 运行时只允许从本地盘加载模型；网盘仅作为这两个精确目录的同步复制源。
 export MODEL_ROOT_DIR="$LOCAL_MODEL_ROOT"
-log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR/$MODEL_SUBDIR)"
+log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR/$MODEL_SUBDIR; 目录: $TTS_MODEL_DIR, $AUDIO_TOKENIZER_DIR)"
 # vocoder tokenizer 跟随模型来源目录，免去运行时连 HF Hub 下载。
-export MOSS_TTS_AUDIO_TOKENIZER="$MODEL_ROOT_DIR/$MODEL_SUBDIR/MOSS-Audio-Tokenizer"
+export MOSS_TTS_AUDIO_TOKENIZER="$MODEL_ROOT_DIR/$MODEL_SUBDIR/$AUDIO_TOKENIZER_DIR"
 
 cd "$MyWorkDir/sglang-omni"
 # 依赖同步(华为云镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
