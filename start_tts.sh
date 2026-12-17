@@ -105,46 +105,33 @@ manifest_of() {
     find "$1" -type f -printf '%P %s\n' | sort | md5sum | cut -d' ' -f1
 }
 
-# 按实际目录解析本次用到的相对路径：优先精确路径；Linux 大小写敏感时，仅对
-# 该路径最后一段在同级目录做文件名大小写匹配（不读取其他目录内容）。
-resolve_required_rel_dir() {
-    local root="$1" rel="$2" parent base match
-    rel="${rel#./}"
-    rel="${rel%/}"
-    if [ -d "$root/$rel" ]; then
-        printf '%s\n' "$rel"
-        return 0
-    fi
-    parent=$(dirname "$rel")
-    base=$(basename "$rel")
-    if [ "$parent" = "." ]; then
-        match=$(find "$root" -maxdepth 1 -mindepth 1 -type d -iname "$base" -printf '%f\n' 2>/dev/null | head -n 1)
-    else
-        match=$(find "$root/$parent" -maxdepth 1 -mindepth 1 -type d -iname "$base" -printf '%f\n' 2>/dev/null | head -n 1)
-    fi
-    if [ -n "$match" ]; then
-        if [ "$parent" = "." ]; then
-            printf '%s\n' "$match"
-        else
-            printf '%s\n' "$parent/$match"
-        fi
-        return 0
-    fi
-    return 1
-}
-
-TOKENIZER_REL_RAW="${MOSS_TTS_AUDIO_TOKENIZER:-OpenMOSS-Team/MOSS-Audio-Tokenizer}"
-if ! MODEL_PATH_REL_ACTUAL=$(resolve_required_rel_dir "$REMOTE_MODEL_ROOT" "$MODEL_PATH_REL"); then
-    log "错误: 模型路径不存在于网盘: $REMOTE_MODEL_ROOT/$MODEL_PATH_REL"
+# 运行时实际模型路径：优先使用本次 CONFIG 中精确存在的 model_path；上游 YAML 的 model_path
+# 可能是仓库 ID 大小写（当前为 OpenMOSS-Team/MOSS-TTS-v1.5）而本地镜像目录为
+# OpenMOSS-Team/Moss-TTS-v1.5（启动器 ecosystem.config.cjs 实际传给 --model-path 的路径）。
+# 若配置路径不存在，则读取启动器实际 --model-path 路径；不扫描父目录或其他模型目录。
+MODEL_PATH_CFG_REL="$MODEL_PATH_REL"
+MODEL_PATH_REL=""
+if [ -d "$REMOTE_MODEL_ROOT/$MODEL_PATH_CFG_REL" ]; then
+    MODEL_PATH_REL="$MODEL_PATH_CFG_REL"
+elif command -v node > /dev/null 2>&1; then
+    RUNTIME_MODEL_PATH=$(MODEL_ROOT_DIR="$LOCAL_MODEL_ROOT" CONFIG="$CONFIG" MyWorkDir="$MyWorkDir" \
+        node -e 'const cfg = require(process.argv[1]); const a = (cfg.apps && cfg.apps[0] && cfg.apps[0].args) || []; const i = a.indexOf("--model-path"); if (i < 0 || !a[i + 1]) process.exit(2); process.stdout.write(a[i + 1]);' \
+        "$MyWorkDir/sglang-omni/ecosystem.config.cjs" 2>/dev/null) || RUNTIME_MODEL_PATH=""
+    case "$RUNTIME_MODEL_PATH" in
+        "$LOCAL_MODEL_ROOT"/*) MODEL_PATH_REL="${RUNTIME_MODEL_PATH#"$LOCAL_MODEL_ROOT"/}" ;;
+    esac
+fi
+if [ -z "$MODEL_PATH_REL" ] || [ ! -d "$REMOTE_MODEL_ROOT/$MODEL_PATH_REL" ]; then
+    log "错误: 模型路径不存在于网盘: 配置=$REMOTE_MODEL_ROOT/$MODEL_PATH_CFG_REL，实际启动=$REMOTE_MODEL_ROOT/${MODEL_PATH_REL:-<未解析>}"
     exit 1
 fi
-if ! TOKENIZER_REL=$(resolve_required_rel_dir "$REMOTE_MODEL_ROOT" "$TOKENIZER_REL_RAW"); then
-    log "错误: tokenizer 路径不存在于网盘: $REMOTE_MODEL_ROOT/$TOKENIZER_REL_RAW"
+TOKENIZER_REL="${MOSS_TTS_AUDIO_TOKENIZER:-OpenMOSS-Team/MOSS-Audio-Tokenizer}"
+if [ ! -d "$REMOTE_MODEL_ROOT/$TOKENIZER_REL" ]; then
+    log "错误: tokenizer 路径不存在于网盘: $REMOTE_MODEL_ROOT/$TOKENIZER_REL"
     exit 1
 fi
-MODEL_PATH_REL="$MODEL_PATH_REL_ACTUAL"
 MODEL_DIRS=("$MODEL_PATH_REL" "$TOKENIZER_REL")
-log "本次使用模型路径: $MODEL_PATH_REL; tokenizer 路径: $TOKENIZER_REL"
+log "配置 model_path: $MODEL_PATH_CFG_REL; 本次实际使用模型路径: $MODEL_PATH_REL; tokenizer 路径: $TOKENIZER_REL"
 
 copy_one() {
     local src_dir="$1" dst_dir="$2" entry="$3" size rel begin seconds
