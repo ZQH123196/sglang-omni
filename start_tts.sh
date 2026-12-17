@@ -100,12 +100,51 @@ REMOTE_MODEL_ROOT="/root/autodl-fs/models"
 LOCAL_MODEL_ROOT="$MyWorkDir/models"
 SYNC_MARKER="$LOCAL_MODEL_ROOT/.sync_manifest"
 COPY_PARALLEL="${COPY_PARALLEL:-8}"
-TOKENIZER_REL="${MOSS_TTS_AUDIO_TOKENIZER:-OpenMOSS-Team/MOSS-Audio-Tokenizer}"
-MODEL_DIRS=("$MODEL_PATH_REL" "$TOKENIZER_REL")
 
 manifest_of() {
     find "$1" -type f -printf '%P %s\n' | sort | md5sum | cut -d' ' -f1
 }
+
+# 按实际目录解析本次用到的相对路径：优先精确路径；Linux 大小写敏感时，仅对
+# 该路径最后一段在同级目录做文件名大小写匹配（不读取其他目录内容）。
+resolve_required_rel_dir() {
+    local root="$1" rel="$2" parent base match
+    rel="${rel#./}"
+    rel="${rel%/}"
+    if [ -d "$root/$rel" ]; then
+        printf '%s\n' "$rel"
+        return 0
+    fi
+    parent=$(dirname "$rel")
+    base=$(basename "$rel")
+    if [ "$parent" = "." ]; then
+        match=$(find "$root" -maxdepth 1 -mindepth 1 -type d -iname "$base" -printf '%f\n' 2>/dev/null | head -n 1)
+    else
+        match=$(find "$root/$parent" -maxdepth 1 -mindepth 1 -type d -iname "$base" -printf '%f\n' 2>/dev/null | head -n 1)
+    fi
+    if [ -n "$match" ]; then
+        if [ "$parent" = "." ]; then
+            printf '%s\n' "$match"
+        else
+            printf '%s\n' "$parent/$match"
+        fi
+        return 0
+    fi
+    return 1
+}
+
+TOKENIZER_REL_RAW="${MOSS_TTS_AUDIO_TOKENIZER:-OpenMOSS-Team/MOSS-Audio-Tokenizer}"
+if ! MODEL_PATH_REL_ACTUAL=$(resolve_required_rel_dir "$REMOTE_MODEL_ROOT" "$MODEL_PATH_REL"); then
+    log "错误: 模型路径不存在于网盘: $REMOTE_MODEL_ROOT/$MODEL_PATH_REL"
+    exit 1
+fi
+if ! TOKENIZER_REL=$(resolve_required_rel_dir "$REMOTE_MODEL_ROOT" "$TOKENIZER_REL_RAW"); then
+    log "错误: tokenizer 路径不存在于网盘: $REMOTE_MODEL_ROOT/$TOKENIZER_REL_RAW"
+    exit 1
+fi
+MODEL_PATH_REL="$MODEL_PATH_REL_ACTUAL"
+MODEL_DIRS=("$MODEL_PATH_REL" "$TOKENIZER_REL")
+log "本次使用模型路径: $MODEL_PATH_REL; tokenizer 路径: $TOKENIZER_REL"
 
 copy_one() {
     local src_dir="$1" dst_dir="$2" entry="$3" size rel begin seconds
