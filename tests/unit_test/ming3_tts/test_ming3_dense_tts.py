@@ -14,6 +14,7 @@ from sglang_omni.models.ming3_tts.config import (
 from sglang_omni.models.ming3_tts.dense_prompt import (
     AUDIO_PATCH,
     AUDIO_START,
+    DENSE_MAXIMUM_DECODE_STEPS,
     DENSE_SPEAKER_PAD,
     DENSE_SPEAKER_START,
     DENSE_TOKEN_IDS,
@@ -144,6 +145,19 @@ def test_dense_prompt_appends_one_patch_token_per_reference_latent() -> None:
     )
     assert latent_position == len(input_ids) - 3
     assert input_ids[latent_position:] == [DENSE_TOKEN_IDS[AUDIO_PATCH]] * 3
+
+
+def test_dense_decode_limit_covers_a_200_token_segment_within_context() -> None:
+    tokenizer = TokenTokenizer()
+    input_ids, _speaker_position, _latent_position = build_dense_speech_prompt(
+        tokenizer,
+        "x" * 200,
+        prompt_text=None,
+        prompt_latent_steps=0,
+        include_speaker=False,
+    )
+    assert DENSE_MAXIMUM_DECODE_STEPS == 1000
+    assert len(input_ids) + DENSE_MAXIMUM_DECODE_STEPS <= 4096
 
 
 def test_dense_stream_excludes_reference_prompt_latents() -> None:

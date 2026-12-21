@@ -1,0 +1,22 @@
+# MOSS-TTS Local 非流式 48GB 显存配置（如 A6000 / RTX 6000 Ada）
+# 用法: sgl-omni serve --config examples/configs/moss_tts_local_48gb.yaml ...
+# 非流式生产关闭 vocoder CUDA Graph，把显存留给解码。
+# 上游 colocated 默认 AR 预算为 0.67；这里显式下调 tts_engine 到 0.60 留出显存余量
+# （preprocessing 沿用 0.15、vocoder 沿用 0.18，三阶段合计 0.93）。
+# 并发上限暂保留 max_running_requests=8（纯上游 KV 池调度；自研准入已于 2026-12-21 移除）
+# （与 moss_tts_48gb.yaml 一致）：48GB 卡 KV 池约 28.8G，高并发与 CUDA Graph 显存未实测，
+# 放大前需云端复测；vocoder stream_slots 默认 16 的取舍见 FORK_CHANGES.md。
+# mps 依据：Item #51 在 RTX 3090 48GB 实测，单副本 mps: off 略优于 mps: auto，
+# 且不引入 MPS daemon 与残留 state 锁风险；N=2 + weight_share 为负收益。
+# 注意：该 48GB 结论不可外推到 96GB（见 moss_tts_local_96gb_dp2.yaml）。
+config_cls: MossTTSLocalPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
+mps: 'off'
+vocoder_cuda_graph: false
+
+stages:
+  tts_engine:
+    gpu_memory_fraction: 0.60
+    engine:
+      max_running_requests: 8
+      max_prefill_tokens: 16384

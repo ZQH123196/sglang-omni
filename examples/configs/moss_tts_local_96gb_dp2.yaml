@@ -1,0 +1,62 @@
+# MOSS-TTS Local 96GB 显存生产配置（RTX PRO 6000 Blackwell 96GB 等）
+# 用法: sgl-omni serve --config examples/configs/moss_tts_local_96gb_dp2.yaml ...
+# 形状：N=2 副本（仅复制 pipeline）+ weight_share=on + mps=on，vocoder_cuda_graph=false。
+# 实测依据（旧含准入 Item #64/Item #68 + 无准入 Item #73，2026-12-21，RTX PRO 6000 Blackwell 96GB / 97,887 MiB；
+# 旧含准入基线 sglang-omni @ b1d47004e、trans_app @ e43a7d1a；无准入为纯上游 d89c44619，生产逐段 max_new_tokens 520–1502）：
+#   - C-2（N=2、mps on + weight_share、256/256）为六组生产对照冠军：
+#     启动 1m06s、peak_running=223/副本、KV token usage 0.62、
+#     Goodput 全量 443.913 / 正常口径（剔除 >120s）442.556 音频s/s、
+#     p50/p95/p99 76.1/104.0/112.9s、峰值显存 70,185 MiB（71.7%）、
+#     0 失败 / 0 0s 音频 / 0 retract、¥0.0106/万字。
+#   - 同变量对照：C-3（N=3、256/256、vocoder 0.040）正常 Goodput 398.502、显存 84,079 MiB（85.9%）；C-2 vs C-3 为严格同变量干净结论（C-2 正常 Goodput 最高、峰值显存最低）。
+#   - 跨档位对照：A/B 为单副本 colocated 1024/1024（vocoder 0.180、peak_running 603/621，正常 327.069 / 398.798）；本配置 256/256、preproc/vocoder 0.04/0.04、engine 0.44/static 0.32、prefill 16384、peak_running 223/副本。
+#   - Item #68 补测 A-256/B-256（单副本 256/256、preproc/vocoder 0.04/0.04、engine 0.60/static 0.600、prefill 32768）：正常 Goodput 266.646 / 379.453（A-256 vs B-256 仅差 MPS off/auto），仍低于本配置；
+#     但 A-256/B-256 vs C-2/C-3 仍残留 prefill（32768 vs 16384）、engine 份额/static、KV 池与副本/MPS/权重共享差异，不能拆为纯 MPS/权重共享增益；详见 trans_app docs/research/moss-tts-local-mps/pro6000-v2/results-20261221.md。
+#   - 无准入严格固定变量（Item #73，纯上游 d89c44619；256/256、preproc/voc 0.04、max_prefill 16384）：
+#     C-2 仍冠军：Goodput 全量 461.653 / 正常 461.675 音频s/s（较旧含准入 +4.0%/+4.3%）、p95 100.57s、0 跑飞、
+#     ¥0.0103/万字、峰值显存 72,073 MiB（73.6%）、启动 45.2s、KV token usage 0.71；
+#     A-256 360.726/297.390、B-256 405.252/400.182、C-3 442.856/438.320；四组均 0 失败/0 0s/0 retract。
+#     C-2-512（512/512）冒烟即触发 CUDA device-side assert（indexSelectSmallIndex）不可用；256/256 为稳定安全甜点。
+#     详见 trans_app docs/research/moss-tts-local-mps/pro6000-v2/results-noadmit-20261221.md。
+#   - 旧 examples/configs/moss_tts_local_96gb_dp3.yaml（N=3、1024/1024）保留仅作历史参考，
+#     已被本配置取代，不再由 start_tts.sh 默认选中。
+# 显存预算（96 GiB 名义容量，144 KiB/token KV）：
+#   placement 声明和 = preprocessing 0.04 + 2 × pipeline 0.44 + vocoder 0.04 = 0.96 ≤ 1.0
+#   - preprocessing：0.04 × 96 = 3.84 GiB
+#   - vocoder：      0.04 × 96 = 3.84 GiB（实测约 2.9 GiB，vocoder_cuda_graph=false）
+#   - pipeline ×2：  0.44 × 96 = 42.24 GiB/副本（单进程预算校验上限）
+#   - max_total_tokens = 131072 → KV 池 131072 × 144 KiB = 18.0 GiB/副本
+#   - mem_fraction_static = 0.32 → 30.72 GiB；leader 权重 8.44 + KV 18.0 = 26.44 GiB，留约 4.3 GiB
+#   - 实测峰值 70,185 MiB（71.7%），距 94% 红线（约 90.2 GiB）余量充足。
+# 并发与 CUDA Graph：max_running_requests=256 与 cuda_graph_max_bs=256 同值
+# （源码启动校验要求 cuda_graph_max_bs >= max_running_requests）。当前 256/256 为
+# Pro 6000 实测最优档（旧含准入与无准入均 256/256 最优）；自研 KV 准入已于 2026-12-21 依 Item #69 移除，转为纯上游
+# retract 恢复；后续调高并发/图档前需云端生产向重测并更新台账（512/512 已证不可用）。
+# 注：Item #64/#68 为旧含准入历史基线；无准入实测为 Item #73（见上），256/256 为稳定安全甜点。
+config_cls: MossTTSLocalPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
+mps: 'on'
+weight_share: 'on'
+vocoder_cuda_graph: false
+
+stages:
+  preprocessing:
+    gpu: 0
+    gpu_memory_fraction: 0.04
+  tts_engine:
+    gpu: 0
+    gpu_memory_fraction: 0.44
+    engine:
+      mem_fraction_static: 0.32
+      max_total_tokens: 131072
+      max_running_requests: 256
+      cuda_graph_max_bs: 256
+      max_prefill_tokens: 16384
+  vocoder:
+    gpu: 0
+    gpu_memory_fraction: 0.04
+
+processes:
+  pipeline:
+    num_replicas: 2
+    replica_devices: [0, 0]

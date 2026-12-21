@@ -1,0 +1,50 @@
+# [DEPRECATED / 历史参考] MOSS-TTS Local 96GB 旧配置（Item #53 数据已作废）。
+# 2026-12-21 Item #64 实测后生产默认已切换为 moss_tts_local_96gb_dp2.yaml
+# （N=2 + mps on + weight_share、256/256：启动 1m06s、正常 Goodput 442.556 音频s/s、
+# 峰值显存 70,185 MiB/71.7%）；本 N=3/1024/1024 配置仅保留作对照参考，不再由
+# start_tts.sh 默认选中。见 trans_app docs/research/moss-tts-local-mps/pro6000-v2/results-20261221.md。
+# 用法: sgl-omni serve --config examples/configs/moss_tts_local_96gb_dp3.yaml ...
+# 形状：N=3 副本（仅复制 pipeline）+ weight_share=on + mps=on，vocoder_cuda_graph=false。
+# 实测依据（Item #53，RTX PRO 6000 Blackwell 96GB / 97,887 MiB）：
+#   - c=1024 60s 调度窗口：Goodput 227.27 音频s/s，0.1484 分/万字，¥0.0207/万字，
+#     1306/1306 成功、0 失败/0 超时，峰值显存 65.24 GiB（68.2%）。
+#   - N=4 回落到 185.69 音频s/s 且出现 2 条 300s 超时；N=3 为最优拐点。
+#   - vocoder_cuda_graph=true 无峰值收益，常驻显存 +7.4 GiB，c=64 冷启动明显变慢。
+# 显存预算（96 GiB 名义容量，144 KiB/token KV）：
+#   placement 声明和 = preprocessing 0.04 + 3 × pipeline 0.30 + vocoder 0.04 = 0.98 ≤ 1.0
+#   - preprocessing：0.04 × 96 = 3.84 GiB（实测约 2.5–3.0 GiB）
+#   - vocoder：      0.04 × 96 = 3.84 GiB（实测约 2.9 GiB，vocoder_cuda_graph=false）
+#   - pipeline ×3：  0.30 × 96 = 28.8 GiB/副本（单进程预算校验上限）
+#   - max_total_tokens = 98304 → KV 池 98304 × 144 KiB = 13.5 GiB/副本
+#   - mem_fraction_static = 0.27 → 25.92 GiB；leader 权重 8.44 + KV 13.5 = 21.94 GiB，留 ~4.0 GiB
+# 并发上限 1024 不做人为限制，由纯上游 KV 池调度（每副本 98304 token；自研准入已于 2026-12-21 移除）。
+# cuda_graph_max_bs 必须 >= max_running_requests（源码启动期校验），显式写同值 1024；
+# 3 副本各自捕获 SGLang decode graph 与 local frame-decode graph（默认 68 个 bucket），
+# 3 x 0.30 配额下的图捕获显存/启动耗时需在 Pro 6000 云端复测。
+config_cls: MossTTSLocalPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
+mps: 'on'
+weight_share: 'on'
+vocoder_cuda_graph: false
+
+stages:
+  preprocessing:
+    gpu: 0
+    gpu_memory_fraction: 0.04
+  tts_engine:
+    gpu: 0
+    gpu_memory_fraction: 0.30
+    engine:
+      mem_fraction_static: 0.27
+      max_total_tokens: 98304
+      max_running_requests: 1024
+      cuda_graph_max_bs: 1024
+      max_prefill_tokens: 16384
+  vocoder:
+    gpu: 0
+    gpu_memory_fraction: 0.04
+
+processes:
+  pipeline:
+    num_replicas: 3
+    replica_devices: [0, 0, 0]

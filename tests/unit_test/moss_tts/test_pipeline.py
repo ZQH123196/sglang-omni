@@ -1020,7 +1020,7 @@ def test_moss_tts_maps_references_token_count_and_checkpoint_defaults() -> None:
     assert state.ref_text == "reference"
     assert state.language == "en"
     assert state.token_count == 120
-    assert state.generation_kwargs["max_new_tokens"] == 4096
+    assert state.generation_kwargs["max_new_tokens"] == 7500
     # Defaults follow the upstream checkpoint's generate() (sampling), not greedy.
     assert state.generation_kwargs["text_temperature"] == 1.5
     assert state.generation_kwargs["text_top_p"] == 1.0

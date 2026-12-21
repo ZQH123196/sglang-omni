@@ -1,0 +1,19 @@
+# MOSS-TTS Local 生产非流式配置（H200 / A100-80G 多进程布局）
+# 用法: sgl-omni serve --config examples/configs/moss_tts_local_prod.yaml ...
+# 非流式生产关闭 vocoder CUDA Graph，把显存留给解码。
+# 上游 colocated 默认 AR 预算为 0.67；这里显式下调 tts_engine 到 0.60 留出显存余量
+# （preprocessing 沿用 0.15、vocoder 沿用 0.18，三阶段合计 0.93）。
+# 并发上限 1024 不做人为限制，由纯上游 KV 池调度（自研准入已于 2026-12-21 移除）。
+# cuda_graph_max_bs 必须 >= max_running_requests（源码启动期校验），因此显式写同值 1024；
+# 默认阶梯会铺到 68 个 decode/frame-decode graph bucket，显存与启动耗时需云端复测。
+config_cls: MossTTSLocalPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
+vocoder_cuda_graph: false
+
+stages:
+  tts_engine:
+    gpu_memory_fraction: 0.60
+    engine:
+      max_running_requests: 1024
+      cuda_graph_max_bs: 1024
+      max_prefill_tokens: 32768

@@ -231,6 +231,17 @@ def load_moss_tts_local_processor(
         raise RuntimeError(_MOSS_TTS_LOCAL_INSTALL_HINT) from exc
 
     normalize_processor_config(processor)
+    audio_tokenizer_override = os.environ.get(
+        "MOSS_TTS_LOCAL_AUDIO_TOKENIZER", ""
+    ).strip()
+    if audio_tokenizer_override:
+        processor.model_config.audio_tokenizer_name_or_path = audio_tokenizer_override
+        logger.info(
+            "MOSS-TTS Local audio tokenizer overridden by "
+            f"MOSS_TTS_LOCAL_AUDIO_TOKENIZER: {audio_tokenizer_override}"
+        )
+    else:
+        pass
     return processor
 
 
@@ -238,17 +249,20 @@ def resolve_audio_tokenizer_model_path(
     processor: MossProcessorConfigSource,
     codec_model_path: str | None,
 ) -> str:
-    if codec_model_path is not None:
+    if codec_model_path:
         return codec_model_path
     else:
         pass
-    return str(
-        getattr(
-            processor.model_config,
-            "audio_tokenizer_name_or_path",
-            DEFAULT_MOSS_TTS_LOCAL_AUDIO_TOKENIZER,
-        )
+    configured_model_path = getattr(
+        processor.model_config,
+        "audio_tokenizer_name_or_path",
+        None,
     )
+    if configured_model_path:
+        return str(configured_model_path)
+    else:
+        pass
+    return DEFAULT_MOSS_TTS_LOCAL_AUDIO_TOKENIZER
 
 
 def create_preprocessing_executor(

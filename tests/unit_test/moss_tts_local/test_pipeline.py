@@ -7,6 +7,7 @@ import dataclasses
 import multiprocessing
 import os
 import pickle
+from pathlib import Path
 import struct
 import sys
 import types
@@ -1082,7 +1083,7 @@ def test_special_token_defaults_match_v15_checkpoint():
 @pytest.mark.parametrize("stream", [False])
 def test_build_generation_kwargs_defaults(stream):
     kwargs = build_generation_kwargs({"stream": stream}, tts_params={})
-    assert kwargs["max_new_tokens"] == 4096
+    assert kwargs["max_new_tokens"] == 7500
     assert kwargs["text_temperature"] == 1.0
     assert kwargs["text_top_p"] == 1.0
     assert kwargs["text_top_k"] == 50
@@ -1250,6 +1251,103 @@ def test_create_preprocessing_executor_uses_shared_encoder(monkeypatch):
     ]
 
 
+def test_moss_local_audio_tokenizer_override_precedence() -> None:
+    from sglang_omni.models.moss_tts_local import stages
+
+    processor = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            audio_tokenizer_name_or_path="codec-from-model-config"
+        )
+    )
+    assert (
+        stages.resolve_audio_tokenizer_model_path(processor, "codec-explicit")
+        == "codec-explicit"
+    )
+    assert (
+        stages.resolve_audio_tokenizer_model_path(processor, None)
+        == "codec-from-model-config"
+    )
+
+    processor.model_config.audio_tokenizer_name_or_path = None
+    assert (
+        stages.resolve_audio_tokenizer_model_path(processor, None)
+        == stages.DEFAULT_MOSS_TTS_LOCAL_AUDIO_TOKENIZER
+    )
+
+
+@pytest.mark.parametrize("env_override", [None, "/models/MOSS-Audio-Tokenizer-v2"])
+def test_moss_local_processor_applies_env_audio_tokenizer_override(
+    monkeypatch: pytest.MonkeyPatch, env_override: str | None
+) -> None:
+    from contextlib import nullcontext
+
+    import transformers
+
+    from sglang_omni.models.moss_tts_local import stages
+
+    class FakeProcessor:
+        def __init__(self, *, tokenizer, audio_tokenizer, model_config):
+            self.tokenizer = tokenizer
+            self.audio_tokenizer = audio_tokenizer
+            self.model_config = model_config
+
+    model_config = types.SimpleNamespace(
+        n_vq=N_VQ,
+        audio_vocab_size=1024,
+        audio_tokenizer_name_or_path="codec-from-model-config",
+    )
+    if env_override is None:
+        monkeypatch.delenv("MOSS_TTS_LOCAL_AUDIO_TOKENIZER", raising=False)
+    else:
+        monkeypatch.setenv("MOSS_TTS_LOCAL_AUDIO_TOKENIZER", env_override)
+    monkeypatch.setattr(stages, "load_moss_processor_class", lambda _: FakeProcessor)
+    monkeypatch.setattr(stages, "moss_transformers_processor_compat", nullcontext)
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: model_config,
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *args, **kwargs: object(),
+    )
+
+    processor = stages.load_moss_tts_local_processor("model")
+
+    assert processor.model_config.audio_tokenizer_name_or_path == (
+        env_override if env_override is not None else "codec-from-model-config"
+    )
+
+
+def test_moss_local_pipeline_config_exposes_audio_tokenizer_override() -> None:
+    from sglang_omni.models.moss_tts_local.config import MossTTSLocalPipelineConfig
+
+    config = MossTTSLocalPipelineConfig(
+        model_path="OpenMOSS-Team/moss-local-test",
+        audio_tokenizer_name_or_path="/models/MOSS-Audio-Tokenizer-v2",
+    )
+    assert (
+        config.stage_factory_kwargs("preprocessing")["codec_model_path"]
+        == "/models/MOSS-Audio-Tokenizer-v2"
+    )
+    assert (
+        config.stage_factory_kwargs("vocoder")["codec_model_path"]
+        == "/models/MOSS-Audio-Tokenizer-v2"
+    )
+
+    default = MossTTSLocalPipelineConfig(
+        model_path="OpenMOSS-Team/moss-local-test"
+    )
+    assert "codec_model_path" not in default.stage_factory_kwargs("preprocessing")
+    assert "codec_model_path" not in default.stage_factory_kwargs("vocoder")
+    with pytest.raises(ValueError, match="audio_tokenizer_name_or_path"):
+        MossTTSLocalPipelineConfig(
+            model_path="OpenMOSS-Team/moss-local-test",
+            audio_tokenizer_name_or_path=" ",
+        )
+
+
 def test_preprocess_and_result_adapter():
     set_moss_tts_local_preprocessing_context(processor=FakeProcessor())
     try:
@@ -1271,6 +1369,26 @@ def test_preprocess_and_result_adapter():
         assert result.data["prompt_tokens"] == data.prompt_rows.shape[0]
     finally:
         clear_moss_tts_local_preprocessing_context()
+
+
+def test_moss_local_production_configs_expected_row_caps() -> None:
+    import yaml
+
+    configs_dir = Path(__file__).resolve().parents[3] / "examples" / "configs"
+    for name, expected_cap in (
+        ("moss_tts_local_prod.yaml", 1024),
+        ("moss_tts_local_96gb_dp3.yaml", 1024),
+        ("moss_tts_local_96gb_dp2.yaml", 256),
+    ):
+        config = yaml.safe_load((configs_dir / name).read_text(encoding="utf-8"))
+        engine = config["stages"]["tts_engine"]["engine"]
+        assert engine["max_running_requests"] == expected_cap
+        assert engine["cuda_graph_max_bs"] == expected_cap
+
+    config_48gb = yaml.safe_load(
+        (configs_dir / "moss_tts_local_48gb.yaml").read_text(encoding="utf-8")
+    )
+    assert config_48gb["stages"]["tts_engine"]["engine"]["max_running_requests"] == 8
 
 
 def test_prepared_request_survives_stage_transport() -> None:

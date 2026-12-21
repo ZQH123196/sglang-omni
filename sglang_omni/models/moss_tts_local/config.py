@@ -110,6 +110,7 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
             "Swahili",
             "Swedish",
             "Tagalog",
+            "Filipino",
             "Thai",
             "Turkish",
             "Vietnamese",
@@ -132,15 +133,23 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
     vocoder_cuda_graph: bool | None = None
     vocoder_cuda_graph_frames: list[int] | None = None
     vocoder_cuda_graph_min_free_gb: float = 3.0
+    audio_tokenizer_name_or_path: str | None = None
+    """Optional local path or repo id replacing the checkpoint's audio tokenizer path for both preprocessing and vocoder."""
     ref_audio_cache: bool = True
     ref_audio_cache_max_items: int = _REF_AUDIO_CACHE_MAX_ITEMS
     ref_audio_cache_max_bytes: int = _REF_AUDIO_CACHE_MAX_BYTES
 
     def stage_factory_kwargs(
         self, stage_name: str
-    ) -> dict[str, bool | int | float | list[int] | None]:
+    ) -> dict[str, bool | int | float | str | list[int] | None]:
+        codec_override = (
+            {"codec_model_path": self.audio_tokenizer_name_or_path}
+            if self.audio_tokenizer_name_or_path is not None
+            else {}
+        )
         if stage_name == "preprocessing":
             return {
+                **codec_override,
                 "ref_audio_cache": self.ref_audio_cache,
                 "ref_audio_cache_max_items": self.ref_audio_cache_max_items,
                 "ref_audio_cache_max_bytes": self.ref_audio_cache_max_bytes,
@@ -160,6 +169,7 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
             pass
         if stage_name == "vocoder":
             return {
+                **codec_override,
                 "vocoder_cuda_graph": resolve_vocoder_cuda_graph(
                     self.vocoder_cuda_graph
                 ),
@@ -206,6 +216,11 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
     def model_post_init(self, __context: object = None) -> None:
         super().model_post_init(__context)
         resolve_vocoder_cuda_graph(self.vocoder_cuda_graph)
+        if (
+            self.audio_tokenizer_name_or_path is not None
+            and not self.audio_tokenizer_name_or_path.strip()
+        ):
+            raise ValueError("audio_tokenizer_name_or_path must not be empty")
         if self.ref_audio_cache_max_items < 1:
             raise ValueError(
                 "ref_audio_cache_max_items must be >= 1; got "
