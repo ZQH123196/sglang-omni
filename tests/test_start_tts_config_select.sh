@@ -70,6 +70,9 @@ run_moss_local_case() {
         LOCAL_MODEL_ROOT="$CASE/work/models" \
         ${tts_env[@]+"${tts_env[@]}"} \
         PM2_CONFIG_LOG="$CASE/pm2-config.log" \
+        PM2_LOCK_FILE="$CASE/tmp/trans-deploy-pm2.lock" \
+        PM2_LOCK_TIMEOUT_SECONDS=10 \
+        SGLANG_OMNI_MPS_STATE_ROOT="$CASE/tmp/sglang-omni-mps-root" \
         TEST_VRAM_MIB="${TEST_VRAM_MIB:-}" \
         ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
         bash "$CASE/repo/start_tts.sh" 2>&1)"

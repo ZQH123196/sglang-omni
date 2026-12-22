@@ -9,6 +9,10 @@
 #   CONFIG=examples/configs/custom.yaml bash start_tts.sh  # 单模型覆盖配置；多选用 CONFIG_<KEY>
 #   SKIP_CODE_SYNC=1 bash start_tts.sh               # 跳过 git 同步（本地分支/固定 commit 验证）
 #   SYNC_PARALLEL=2 bash start_tts.sh                # 模型目录 rsync 并发上限（默认等于所选目录数）
+#   PM2_LOCK_FILE=/tmp/trans-deploy-pm2.lock bash start_tts.sh      # PM2 启动段文件锁路径
+#   PM2_LOCK_TIMEOUT_SECONDS=180 bash start_tts.sh                  # 等待 PM2 锁的超时秒数（默认 180）
+#   SGLANG_OMNI_MPS_STATE_ROOT=/tmp/sglang-omni-mps-root bash start_tts.sh  # MPS 状态根目录
+#   UV_SYNC_TIMEOUT_SECONDS=180 bash start_tts.sh                   # uv sync 超时秒数（默认 180）
 #
 # 注意：--model-path 始终由所选模型 key 或 MODEL_PATH_<KEY> 决定，会覆盖 YAML 里的 model_path；
 # 若使用自定义模型目录，请同时设置对应的 MODEL_PATH_<KEY>。
@@ -490,46 +494,281 @@ log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR; 使用路径: ${MODEL_DIRS[*]
 
 # 依赖同步(华为云镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
 # 镜像地址换掉会让缓存键对不上, 全量重下; 统一一处改。
-log "同步依赖: uv sync"
+# 不强制 UV_OFFLINE=1: 缓存缺 wheel 时离线模式会秒退; 用明确超时暴露网络/缓存问题,
+# 无卡阶段需提前预热并校验 uv 缓存。
+UV_SYNC_TIMEOUT_SECONDS="${UV_SYNC_TIMEOUT_SECONDS:-180}"
+case "$UV_SYNC_TIMEOUT_SECONDS" in
+    ''|*[!0-9]*|0)
+        log "错误: UV_SYNC_TIMEOUT_SECONDS 必须是正整数: $UV_SYNC_TIMEOUT_SECONDS"
+        exit 1
+        ;;
+esac
+if ! command -v timeout > /dev/null 2>&1; then
+    log "错误: 未找到 timeout 命令(coreutils)，无法为 uv sync 设置超时"
+    exit 1
+fi
+log "同步依赖: uv sync (超时 ${UV_SYNC_TIMEOUT_SECONDS}s)"
 # 用 --frozen: 版本完全按仓库里的 uv.lock。谁改了 pyproject 没跑 uv lock,
 # 启动会当场失败, 不会静默装出另一组版本, 缓存也就不会被悄悄换掉。
-uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple
+timeout --kill-after=10 "$UV_SYNC_TIMEOUT_SECONDS" uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple
+uv_sync_exit=$?
+if [ "$uv_sync_exit" -ne 0 ]; then
+    if [ "$uv_sync_exit" -eq 124 ] || [ "$uv_sync_exit" -eq 137 ]; then
+        log "错误: uv sync 超时 (${UV_SYNC_TIMEOUT_SECONDS}s, exit=$uv_sync_exit); 无卡阶段请先预热并校验 uv 缓存，不要盲目设置 UV_OFFLINE=1"
+    else
+        log "错误: uv sync 失败 (exit=$uv_sync_exit); 请检查网络/镜像与 uv 缓存，无卡阶段请先预热并校验 uv 缓存"
+    fi
+    exit 1
+fi
 source .venv/bin/activate
 
 # --- pm2 托管 ---
+# PM2 首次调用会拉起 God Daemon；同机部署脚本并发调用 pm2 会触发双 God Daemon 竞争。
+# 用 flock 串行化整个 pm2 关键段，锁路径与等待超时可通过环境变量覆盖。
+PM2_LOCK_FILE="${PM2_LOCK_FILE:-/tmp/trans-deploy-pm2.lock}"
+PM2_LOCK_TIMEOUT_SECONDS="${PM2_LOCK_TIMEOUT_SECONDS:-180}"
+case "$PM2_LOCK_TIMEOUT_SECONDS" in
+    ''|*[!0-9]*)
+        log "错误: PM2_LOCK_TIMEOUT_SECONDS 必须是非负整数: $PM2_LOCK_TIMEOUT_SECONDS"
+        exit 1
+        ;;
+esac
+if [ -z "$PM2_LOCK_FILE" ]; then
+    log "错误: PM2_LOCK_FILE 不能为空"
+    exit 1
+fi
+if ! command -v flock > /dev/null 2>&1; then
+    log "错误: 未找到 flock 命令(util-linux)，无法串行化 pm2 启动"
+    exit 1
+fi
+if ! exec 9>>"$PM2_LOCK_FILE" 2>/dev/null; then
+    log "错误: 无法打开 PM2 锁文件: $PM2_LOCK_FILE"
+    exit 1
+fi
+log "等待 PM2 启动锁: $PM2_LOCK_FILE (超时 ${PM2_LOCK_TIMEOUT_SECONDS}s)"
+if ! flock -x -w "$PM2_LOCK_TIMEOUT_SECONDS" 9; then
+    log "错误: 在 ${PM2_LOCK_TIMEOUT_SECONDS}s 内未获取到 PM2 启动锁 $PM2_LOCK_FILE; 同机另一个部署脚本可能正在操作 pm2"
+    exit 1
+fi
+log "已获取 PM2 启动锁: $PM2_LOCK_FILE"
+
+is_search_or_inspection_process() {
+    case "${1##*/}" in
+        grep|egrep|fgrep|rg|pgrep|pkill|awk|gawk|mawk|sed|ps)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_inline_shell_command_process() {
+    local argv0_base="${1##*/}"
+    shift
+    case "$argv0_base" in
+        bash|sh|dash|zsh|ksh)
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -c|-?*c*)
+                case "$arg" in
+                    --*)
+                        ;;
+                    *)
+                        return 0
+                        ;;
+                esac
+                ;;
+        esac
+    done
+    return 1
+}
+
+ps_args_match_active_tts_kind() {
+    local requested_kind="$1" process_args="$2"
+    local -a argv=()
+    read -r -a argv <<< "$process_args" || true
+    if [ "${#argv[@]}" -eq 0 ]; then
+        return 1
+    fi
+    local argv0_base="${argv[0]##*/}"
+    if is_search_or_inspection_process "$argv0_base"; then
+        return 1
+    fi
+    if is_inline_shell_command_process "$argv0_base" "${argv[@]:1}"; then
+        return 1
+    fi
+    # 进程实际可执行入口只可能在 argv[0]（直接执行）或 argv[1]（解释器执行脚本），
+    # 只在这两个位置匹配，避免把 shell 命令文本或其它进程参数中的同名文字当成活跃进程。
+    local is_serve=0 is_mps=0 index token_base next_token
+    for index in 0 1; do
+        [ "$index" -lt "${#argv[@]}" ] || continue
+        token_base="${argv[$index]##*/}"
+        next_token="${argv[$((index + 1))]:-}"
+        if [ "$token_base" = "sgl-omni" ] && [ "$next_token" = "serve" ]; then
+            is_serve=1
+        fi
+        case "$token_base" in
+            nvidia-cuda-mps|nvidia-cuda-mps-*)
+                is_mps=1
+                ;;
+        esac
+    done
+    case "$requested_kind" in
+        serve) [ "$is_serve" -eq 1 ] ;;
+        mps) [ "$is_mps" -eq 1 ] ;;
+        all) [ "$is_serve" -eq 1 ] || [ "$is_mps" -eq 1 ] ;;
+        *)
+            log "错误: 未知的进程匹配类型: $requested_kind"
+            return 2
+            ;;
+    esac
+}
+
+collect_active_tts_mps_processes() {
+    local requested_kind="$1" snapshot line pid process_args
+    if ! snapshot="$(ps -eo pid=,args=)"; then
+        return 1
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        read -r pid process_args <<< "$line" || continue
+        [ -n "${pid:-}" ] || continue
+        if [ "$pid" = "$$" ] || [ "$pid" = "${BASHPID:-}" ]; then
+            continue
+        fi
+        if ps_args_match_active_tts_kind "$requested_kind" "$process_args"; then
+            printf '%s %s\n' "$pid" "$process_args"
+        fi
+    done <<< "$snapshot"
+}
+
+# MPS 状态目录路径使用引擎同一环境变量覆盖；默认与 root 用户下引擎默认路径一致。
+MPS_STATE_ROOT_RAW="${SGLANG_OMNI_MPS_STATE_ROOT:-/tmp/sglang-omni-mps-root}"
+MPS_STATE_ROOT="$MPS_STATE_ROOT_RAW"
+while [ "${MPS_STATE_ROOT%/}" != "$MPS_STATE_ROOT" ]; do
+    MPS_STATE_ROOT="${MPS_STATE_ROOT%/}"
+done
+case "$MPS_STATE_ROOT" in
+    ""|/)
+        log "错误: SGLANG_OMNI_MPS_STATE_ROOT 不能为空或根目录: $MPS_STATE_ROOT_RAW"
+        exit 1
+        ;;
+    /*)
+        ;;
+    *)
+        log "错误: SGLANG_OMNI_MPS_STATE_ROOT 必须是绝对路径: $MPS_STATE_ROOT_RAW"
+        exit 1
+        ;;
+esac
+
+clean_stale_mps_state_if_safe() {
+    local active_processes
+    if ! active_processes="$(collect_active_tts_mps_processes all)"; then
+        log "错误: 无法检查活跃的 sgl-omni serve / nvidia-cuda-mps 进程"
+        exit 1
+    fi
+    if [ -n "$active_processes" ]; then
+        log "检测到活跃的 sgl-omni serve / nvidia-cuda-mps 进程, 跳过清理陈旧 MPS 状态目录 $MPS_STATE_ROOT:"
+        local active_line
+        while IFS= read -r active_line; do
+            log "  $active_line"
+        done <<< "$active_processes"
+        return 0
+    fi
+    if [ ! -d "$MPS_STATE_ROOT" ]; then
+        log "MPS 状态根目录不存在, 无需清理: $MPS_STATE_ROOT"
+        return 0
+    fi
+    local -a stale_state_dirs=()
+    local entry
+    shopt -s nullglob
+    for entry in "$MPS_STATE_ROOT"/GPU-*; do
+        stale_state_dirs+=("$entry")
+    done
+    shopt -u nullglob
+    if [ "${#stale_state_dirs[@]}" -eq 0 ]; then
+        log "确认无活跃进程, 无陈旧 MPS 状态目录需要清理: $MPS_STATE_ROOT"
+        return 0
+    fi
+    log "确认无活跃 sgl-omni serve / nvidia-cuda-mps 进程, 清理陈旧 MPS 状态目录 $MPS_STATE_ROOT:"
+    local removed_count=0
+    for entry in "${stale_state_dirs[@]}"; do
+        if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+            log "  跳过非目录或符号链接项: $entry"
+            continue
+        fi
+        log "  删除 $entry"
+        if ! rm -rf -- "$entry"; then
+            log "错误: 无法删除陈旧 MPS 状态目录: $entry"
+            exit 1
+        fi
+        removed_count=$((removed_count + 1))
+    done
+    log "MPS 陈旧状态目录清理完成: 删除 $removed_count 个"
+}
+
+clean_stale_mps_state_if_safe
+
 if ! command -v pm2 > /dev/null 2>&1; then
     if ! command -v npm > /dev/null 2>&1; then
         log "未找到 pm2, 也没有 npm 可用于安装。请先安装 Node.js/npm 后重试。"
         exit 1
     fi
     log "未找到 pm2, 使用 npmmirror 安装"
-    npm install -g pm2 --registry=https://registry.npmmirror.com || {
+    npm install -g pm2 --registry=https://registry.npmmirror.com 9>&- || {
         log "pm2 安装失败"
         exit 1
     }
 fi
 
 # pm2 自己的日志默认不轮转, debug 级别的输出会写满系统盘。
-if ! pm2 describe pm2-logrotate > /dev/null 2>&1; then
+if ! pm2 describe pm2-logrotate > /dev/null 2>&1 9>&-; then
     log "安装 pm2-logrotate (日志轮转)"
-    npm_config_registry=https://registry.npmmirror.com pm2 install pm2-logrotate
+    npm_config_registry=https://registry.npmmirror.com pm2 install pm2-logrotate 9>&-
 fi
 
 # 旧版脚本用 nohup 直接拉起的实例会占住 :8000, 先让它优雅退出(回收子进程要时间)。
-if ! pm2 describe sglang-omni > /dev/null 2>&1 && pgrep -f "sgl-omni serve" > /dev/null; then
-    log "停止旧的手工启动实例, 等待优雅退出 (最多 30s)"
-    pkill -f "sgl-omni serve"
-    for _ in $(seq 1 30); do
-        pgrep -f "sgl-omni serve" > /dev/null || break
-        sleep 1
-    done
+if ! pm2 describe sglang-omni > /dev/null 2>&1 9>&-; then
+    if ! manual_serve_processes="$(collect_active_tts_mps_processes serve)"; then
+        log "错误: 无法检查活跃的 sgl-omni serve 进程"
+        exit 1
+    fi
+    if [ -n "$manual_serve_processes" ]; then
+        log "停止旧的手工启动实例, 等待优雅退出 (最多 30s):"
+        while IFS= read -r active_line; do
+            active_pid="${active_line%% *}"
+            log "  SIGTERM $active_line"
+            kill "$active_pid" 2>/dev/null || true
+        done <<< "$manual_serve_processes"
+        for _ in $(seq 1 30); do
+            if ! remaining_serve_processes="$(collect_active_tts_mps_processes serve)"; then
+                log "错误: 无法检查旧实例退出状态"
+                exit 1
+            fi
+            [ -z "$remaining_serve_processes" ] && break
+            sleep 1
+        done
+        if [ -n "${remaining_serve_processes:-}" ]; then
+            log "警告: 旧的手工启动实例 30s 后仍在运行, pm2 启动可能因端口被占而失败:"
+            while IFS= read -r active_line; do
+                log "  $active_line"
+            done <<< "$remaining_serve_processes"
+        fi
+    fi
 fi
 
 # 每次重建进程, 保证参数/env 与本次模型选择一致, 并清零重启计数。
 # 先清掉所有已知 TTS 进程，避免上次选择遗留的模型继续占显存/端口。
 log "停止 pm2 中已有的 TTS 实例 (优雅退出最多等 30s)"
 for app in sglang-omni sglang-omni-moss-local sglang-omni-ming sglang-omni-zonos; do
-    pm2 delete "$app" > /dev/null 2>&1 || true
+    pm2 delete "$app" > /dev/null 2>&1 9>&- || true
 done
 
 export TTS_REPO_DIR="$REPO_DIR"
@@ -550,7 +789,7 @@ for index in "${!SELECTED_KEYS[@]}"; do
     export TTS_PORT="$port"
     export CONFIG="$cfg"
     log "启动 pm2 进程: $app_name (model=$key, port=$port, model_path=$TTS_MODEL_PATH, config=${cfg:-<内置默认>})"
-    pm2 start ecosystem.config.cjs --update-env || {
+    pm2 start ecosystem.config.cjs --update-env 9>&- || {
         log "pm2 未能拉起 $app_name"
         exit 1
     }
@@ -558,7 +797,13 @@ for index in "${!SELECTED_KEYS[@]}"; do
         FIRST_APP="$app_name"
     fi
 done
-pm2 save
+pm2 save 9>&-
+if ! flock -u 9; then
+    log "错误: 释放 PM2 启动锁失败: $PM2_LOCK_FILE"
+    exit 1
+fi
+exec 9>&-
+log "已释放 PM2 启动锁: $PM2_LOCK_FILE"
 if [ "${#SELECTED_KEYS[@]}" -eq 1 ]; then
     log "pm2 已接管, 下面是日志 (Ctrl-C 只退出日志追踪, 服务继续运行)"
     pm2 logs "$FIRST_APP"

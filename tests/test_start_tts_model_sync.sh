@@ -99,6 +99,9 @@ run_sync_case() {
         MODEL_PATH_MING="${TEST_MODEL_PATH_MING:-ming-tts}" \
         MODEL_PATH_ZONOS="${TEST_MODEL_PATH_ZONOS:-zonos-tts}" \
         PM2_CALL_LOG="$CASE/pm2.log" \
+        PM2_LOCK_FILE="$CASE/tmp/trans-deploy-pm2.lock" \
+        PM2_LOCK_TIMEOUT_SECONDS=10 \
+        SGLANG_OMNI_MPS_STATE_ROOT="$CASE/tmp/sglang-omni-mps-root" \
         ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
         bash "$CASE/repo/start_tts.sh" 2>&1)"
     RUN_STATUS=$?
