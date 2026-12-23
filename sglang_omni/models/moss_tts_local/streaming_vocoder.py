@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Mapping
 
 import torch
 
@@ -24,8 +24,13 @@ from sglang_omni.models.moss_tts.codec_session import (
     CoalescedStepPlan,
     CodecStreamSession,
 )
+from sglang_omni.models.moss_tts.continuation import (
+    CONTINUATION_PREFIX_STREAM_KEY,
+    trim_continuation_prefix_samples,
+)
 from sglang_omni.models.moss_tts.vocoder import decode_codes_batch
 from sglang_omni.models.moss_tts_local.payload_types import MossTTSLocalState
+from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.message import IncomingMessage
 from sglang_omni.scheduling.pipeline_state import build_usage
@@ -44,9 +49,13 @@ _SOURCE_HINT = "MOSS-TTS Local"
 class LocalStreamState:
     slot: int | None = None
     pending: list[torch.Tensor] = field(default_factory=list)
+    prefix_pending: list[torch.Tensor] = field(default_factory=list)
     n_vq: int | None = None
     initial_chunk_frames: int = 0
     threshold: int = 0
+    prefix_audio_frames: int = 0
+    prefix_frames_remaining: int = 0
+    prefix_frames_suppressed: int = 0
 
 
 class MossTTSLocalStreamingVocoderScheduler(
@@ -185,6 +194,21 @@ class MossTTSLocalStreamingVocoderScheduler(
         origin: str,
     ) -> None:
         if origin == "payload":
+            payload_data = source.data
+            if isinstance(payload_data, dict):
+                prefix_audio_frames = payload_data.get("prefix_audio_frames")
+                if (
+                    isinstance(prefix_audio_frames, int)
+                    and not isinstance(prefix_audio_frames, bool)
+                    and prefix_audio_frames > 0
+                ):
+                    self.latch_prefix_audio_frames(
+                        request_id, state, prefix_audio_frames
+                    )
+                else:
+                    pass
+            else:
+                pass
             if state.threshold > 0:
                 return
             else:
@@ -212,8 +236,49 @@ class MossTTSLocalStreamingVocoderScheduler(
             state.n_vq = n_vq
         else:
             pass
+        prefix_audio_frames = metadata.get("prefix_audio_frames")
+        if prefix_audio_frames is not None:
+            if not isinstance(prefix_audio_frames, (int, str)):
+                raise ValueError(
+                    "MOSS-TTS Local stream prefix_audio_frames must be an integer"
+                )
+            elif int(prefix_audio_frames) > 0:
+                self.latch_prefix_audio_frames(request_id, state, prefix_audio_frames)
+            elif int(prefix_audio_frames) < 0:
+                raise ValueError(
+                    "MOSS-TTS Local stream prefix_audio_frames must be >= 0"
+                )
+            else:
+                pass
+        else:
+            pass
         if state.threshold == 0:
             self.latch_thresholds(request_id, state, metadata)
+        else:
+            pass
+
+    def latch_prefix_audio_frames(
+        self,
+        request_id: str,
+        state: LocalStreamState,
+        value: int | str,
+    ) -> None:
+        resolved = int(value)
+        if resolved <= 0:
+            raise ValueError(
+                "MOSS-TTS Local stream prefix_audio_frames for "
+                f"{request_id!r} must be > 0, got {value}"
+            )
+        elif state.prefix_audio_frames > 0 and state.prefix_audio_frames != resolved:
+            raise ValueError(
+                "MOSS-TTS Local stream prefix_audio_frames changed for "
+                f"{request_id!r}: {state.prefix_audio_frames} -> {resolved}"
+            )
+        elif state.prefix_audio_frames == 0:
+            state.prefix_audio_frames = resolved
+            state.prefix_frames_remaining = max(
+                0, resolved - state.prefix_frames_suppressed
+            )
         else:
             pass
 
@@ -245,15 +310,66 @@ class MossTTSLocalStreamingVocoderScheduler(
     ) -> None:
         del request_id
         if codes.ndim == 1:
-            state.pending.append(codes)
+            frames = [codes]
         elif codes.ndim == 2:
-            state.pending.extend(codes.unbind(0))
+            frames = list(codes.unbind(0))
         else:
             raise ValueError(
                 f"MOSS-TTS Local validated stream codes must be 1-D or 2-D, "
                 f"got {tuple(codes.shape)}"
             )
+        for frame in frames:
+            if state.prefix_frames_remaining > 0:
+                state.prefix_pending.append(frame)
+                state.prefix_frames_remaining -= 1
+            else:
+                state.pending.append(frame)
         self.ensure_slot(state)
+
+    def ingest_stream_item(
+        self, request_id: str, item: StreamItem
+    ) -> LocalStreamState | None:
+        metadata = item.metadata
+        prefix_chunk = (
+            isinstance(metadata, Mapping)
+            and metadata.get(CONTINUATION_PREFIX_STREAM_KEY) is True
+        )
+        state = super().ingest_stream_item(request_id, item)
+        if state is not None:
+            if prefix_chunk and state.prefix_audio_frames == 0 and state.pending:
+                state.prefix_frames_suppressed += len(state.pending)
+                state.prefix_pending.extend(state.pending)
+                state.pending = []
+            else:
+                pass
+            self.flush_prefix_pending(state)
+        else:
+            pass
+        return state
+
+    def flush_prefix_pending(self, state: LocalStreamState) -> None:
+        if not state.prefix_pending:
+            return
+        else:
+            pass
+        if state.slot is None:
+            state.slot = self.ensure_session_graphed().acquire()
+            if state.slot is None:
+                return
+            else:
+                pass
+        else:
+            pass
+        frames = state.prefix_pending
+        state.prefix_pending = []
+        session = self.ensure_session_graphed()
+        offset = 0
+        total_frames = len(frames)
+        while offset < total_frames:
+            step_frames = min(self.max_step_frames, total_frames - offset)
+            codes = torch.stack(frames[offset : offset + step_frames], dim=1)
+            session.step({state.slot: codes})
+            offset += step_frames
 
     def decode_delta(
         self, request_id: str, state: LocalStreamState, *, is_final: bool
@@ -263,14 +379,28 @@ class MossTTSLocalStreamingVocoderScheduler(
         slot-starved; steady-state chunks decode through the coalesced step
         hooks instead."""
         del request_id, is_final
+        self.flush_prefix_pending(state)
         audio_parts: list[torch.Tensor] = []
         if state.slot is None and state.pending:
             # note (Zhang Yiyang): slot-starved — every frame is still
-            # buffered; decode batched in one full-sequence call
-            # (non-streaming route).
-            codes = torch.stack(state.pending, dim=1).transpose(0, 1).contiguous()
+            # buffered; decode prefix + generated frames batched in one
+            # full-sequence call (non-streaming route).
+            prefix_frames = state.prefix_pending
+            prefix_frame_count = len(prefix_frames)
+            frames = prefix_frames + state.pending
+            state.prefix_pending = []
             state.pending = []
-            audio_parts.append(self.decode_codes_rows([codes])[0])
+            codes = torch.stack(frames, dim=0)
+            waveform = self.decode_codes_rows([codes])[0]
+            if prefix_frame_count > 0:
+                waveform = trim_continuation_prefix_samples(
+                    waveform,
+                    prefix_frame_count,
+                    int(codes.shape[0]),
+                )
+            else:
+                pass
+            audio_parts.append(waveform)
         elif state.slot is not None:
             session = self.ensure_session_graphed()
             while state.pending:
@@ -325,6 +455,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         self, request_id: str, state: LocalStreamState
     ) -> None:
         del request_id
+        state.prefix_pending = []
         if state.slot is not None and self.session is not None:
             self.session.release(state.slot)
         else:
@@ -562,6 +693,40 @@ class MossTTSLocalStreamingVocoderScheduler(
         else:
             state.threshold = self.stream_chunk_frames
 
+    def decode_codes_for_state(
+        self,
+        state: MossTTSLocalState,
+        codes: torch.Tensor,
+    ) -> tuple[torch.Tensor, int, int]:
+        prefix_codes = state.prefix_audio_codes
+        prefix_frame_count = int(state.prefix_audio_frames)
+        if prefix_codes is None:
+            return codes, 0, int(codes.shape[0])
+        else:
+            pass
+        prefix_tensor = torch.as_tensor(prefix_codes, dtype=torch.long, device="cpu")
+        if prefix_tensor.numel() == 0:
+            return codes, 0, int(codes.shape[0])
+        else:
+            pass
+        if prefix_tensor.ndim != 2:
+            raise ValueError(
+                "MOSS-TTS Local prefix audio codes must be 2-D [T, n_vq], got "
+                f"{tuple(prefix_tensor.shape)}"
+            )
+        else:
+            pass
+        prefix_tensor = prefix_tensor[:, : self.n_vq]
+        if prefix_frame_count <= 0:
+            prefix_frame_count = int(prefix_tensor.shape[0])
+        else:
+            pass
+        combined_codes = torch.cat(
+            [prefix_tensor, codes[:, : self.n_vq]],
+            dim=0,
+        )
+        return combined_codes, prefix_frame_count, int(combined_codes.shape[0])
+
     def decode_payload_codes(self, payload: StagePayload) -> torch.Tensor | None:
         state = MossTTSLocalState.from_dict(payload.data)
         if state.audio_codes is None:
@@ -573,7 +738,19 @@ class MossTTSLocalStreamingVocoderScheduler(
             return None
         else:
             pass
-        return self.decode_codes_rows([rows])[0]
+        combined_codes, prefix_frame_count, total_frame_count = (
+            self.decode_codes_for_state(state, rows)
+        )
+        waveform = self.decode_codes_rows([combined_codes])[0]
+        if prefix_frame_count > 0:
+            waveform = trim_continuation_prefix_samples(
+                waveform,
+                prefix_frame_count,
+                total_frame_count,
+            )
+        else:
+            pass
+        return waveform
 
     def prepare_codes(
         self, payload: StagePayload
@@ -602,6 +779,8 @@ class MossTTSLocalStreamingVocoderScheduler(
             wav, source_hint=_SOURCE_HINT, keep_channels=True
         )
         state.audio_codes = None
+        state.prefix_audio_codes = None
+        state.prefix_audio_frames = 0
         state.sample_rate = self.sample_rate
         payload.data = state.to_dict()
         payload.data.update(audio_payload)
@@ -632,18 +811,45 @@ class MossTTSLocalStreamingVocoderScheduler(
 
     def vocode_batch(self, payloads: list[StagePayload]) -> list[StagePayload]:
         prepared = [self.prepare_codes(payload) for payload in payloads]
-        codes_list = [codes for _, codes in prepared if codes is not None]
-        decoded = iter(self.decode_codes_rows(codes_list)) if codes_list else iter(())
+        decode_inputs: list[torch.Tensor] = []
+        decode_frames: list[tuple[int, int]] = []
+        for state, codes in prepared:
+            if codes is None:
+                decode_frames.append((0, 0))
+                continue
+            else:
+                pass
+            combined_codes, prefix_frame_count, total_frame_count = (
+                self.decode_codes_for_state(state, codes)
+            )
+            decode_inputs.append(combined_codes)
+            decode_frames.append((prefix_frame_count, total_frame_count))
+        decoded = (
+            iter(self.decode_codes_rows(decode_inputs)) if decode_inputs else iter(())
+        )
         results = []
-        for payload, (state, codes) in zip(payloads, prepared):
+        for payload, (state, codes), (prefix_frame_count, total_frame_count) in zip(
+            payloads, prepared, decode_frames
+        ):
             if codes is None:
                 state.audio_codes = None
+                state.prefix_audio_codes = None
+                state.prefix_audio_frames = 0
                 payload.data = state.to_dict()
                 results.append(payload)
                 continue
             else:
                 pass
-            results.append(self.store_vocoder_result(payload, state, next(decoded)))
+            waveform = next(decoded)
+            if prefix_frame_count > 0:
+                waveform = trim_continuation_prefix_samples(
+                    waveform,
+                    prefix_frame_count,
+                    total_frame_count,
+                )
+            else:
+                pass
+            results.append(self.store_vocoder_result(payload, state, waveform))
         return results
 
     def vocode(self, payload: StagePayload) -> StagePayload:

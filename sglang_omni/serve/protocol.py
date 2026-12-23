@@ -577,6 +577,7 @@ class CreateSpeechRequest(BaseModel):
     task_type: str | None = None  # e.g. "Base", "CustomVoice", "VoiceDesign"
     language: str | None = None
     instructions: str | None = None  # style/emotion instructions
+    mode: Literal["continuation", "generation"] | None = None
 
     # Voice cloning parameters
     ref_audio: str | None = None  # path or URL to reference audio
@@ -625,6 +626,7 @@ class SpeechBatchItem(BaseModel):
     task_type: object = None
     language: object = None
     instructions: object = None
+    mode: Literal["continuation", "generation"] | None = None
     ref_audio: object = None
     ref_text: object = None
     references: object = None
@@ -665,6 +667,7 @@ class CreateSpeechBatchRequest(BaseModel):
     task_type: str | None = None
     language: str | None = None
     instructions: str | None = None
+    mode: Literal["continuation", "generation"] | None = None
     ref_audio: str | None = None
     ref_text: str | None = None
     references: list[SpeechReference] | None = None
@@ -749,6 +752,7 @@ class SpeechStreamSessionConfig(BaseModel):
     task_type: str | None = None
     language: str | None = None
     instructions: str | None = None
+    mode: Literal["continuation", "generation"] | None = None
     ref_audio: str | None = None
     ref_text: str | None = None
     references: list[SpeechReference] | None = None

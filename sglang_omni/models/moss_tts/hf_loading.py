@@ -59,11 +59,17 @@ class MossRequestProcessor(Protocol[MossReferenceT]):
         language: str | None = None,
     ) -> MossUserMessage: ...
 
+    def build_assistant_message(
+        self,
+        audio_codes_list: list[MossAudioReference],
+        content: str = "<|audio|>",
+    ) -> MossUserMessage: ...
+
     def __call__(
         self,
         conversations: list[list[MossUserMessage]],
         *,
-        mode: Literal["generation"] = "generation",
+        mode: Literal["generation", "continuation"] = "generation",
     ) -> BatchFeature: ...
 
 

@@ -15,6 +15,9 @@ from sglang_omni.model_runner.prefill_inputs import (
     OmniPrefillInputs,
     attach_omni_prefill_inputs,
 )
+from sglang_omni.models.moss_tts.continuation import (
+    CONTINUATION_PREFIX_STREAM_KEY,
+)
 from sglang_omni.models.moss_tts.model_runner import MossTTSModelRunner
 from sglang_omni.models.moss_tts_local.radix_hash import build_rows_and_radix_token_ids
 from sglang_omni.models.moss_tts_local.request_builders import (
@@ -67,6 +70,67 @@ class MossTTSLocalModelRunner(ModelRunner):
     def set_stream_outbox(self, outbox: Queue[OutgoingMessage]) -> None:
         self.outbox = outbox
 
+    def flush_stream_prefix(
+        self,
+        request_id: str,
+        data: MossTTSLocalSGLangRequestData,
+        metadata: dict[str, object],
+    ) -> None:
+        if data.stream_prefix_sent:
+            return
+        else:
+            pass
+        prefix_audio_codes = data.state.prefix_audio_codes
+        if not isinstance(prefix_audio_codes, torch.Tensor):
+            return
+        else:
+            pass
+        if int(prefix_audio_codes.numel()) == 0:
+            return
+        else:
+            pass
+        n_vq_value = metadata.get("n_vq")
+        if (
+            not isinstance(n_vq_value, int)
+            or isinstance(n_vq_value, bool)
+            or n_vq_value <= 0
+        ):
+            raise RuntimeError("MOSS-TTS Local stream metadata is missing a valid n_vq")
+        else:
+            pass
+        if int(prefix_audio_codes.ndim) != 2 or int(prefix_audio_codes.shape[1]) != int(
+            n_vq_value
+        ):
+            raise ValueError(
+                "MOSS-TTS Local prefix audio codes must have shape [T, n_vq]"
+            )
+        else:
+            pass
+        prefix_frames = prefix_audio_codes.detach().to(dtype=torch.long, device="cpu")
+        prefix_rows = torch.cat(
+            [
+                torch.zeros(
+                    (int(prefix_frames.shape[0]), 1),
+                    dtype=torch.long,
+                ),
+                prefix_frames,
+            ],
+            dim=1,
+        )
+        prefix_metadata = dict(metadata)
+        prefix_metadata[CONTINUATION_PREFIX_STREAM_KEY] = True
+        prefix_metadata["prefix_audio_frames"] = int(prefix_frames.shape[0])
+        self.outbox.put(
+            OutgoingMessage(
+                request_id=request_id,
+                type="stream",
+                target=self.vocoder_target,
+                data=prefix_rows,
+                metadata=prefix_metadata,
+            )
+        )
+        data.stream_prefix_sent = True
+
     def flush_stream_rows(
         self, request_id: str, data: MossTTSLocalSGLangRequestData, *, force: bool
     ) -> None:
@@ -86,6 +150,7 @@ class MossTTSLocalModelRunner(ModelRunner):
             return
         else:
             pass
+        self.flush_stream_prefix(request_id, data, metadata)
         rows = pending[0] if len(pending) == 1 else torch.stack(pending)
         pending.clear()
         data.stream_first_batch_sent = True

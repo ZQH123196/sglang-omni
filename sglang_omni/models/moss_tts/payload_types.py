@@ -81,6 +81,7 @@ class MossTTSState(DeclarativeStateBase):
     )
     delayed_audio_codes: torch.Tensor | None = wire(None, codec="tensor_cpu")
     assistant_start_length: int = wire(0, emit="truthy", codec="int")
+    prefix_audio_frames: int = wire(0, emit="truthy", codec="int")
 
 
 def load_moss_tts_state(payload: StagePayload) -> MossTTSState:

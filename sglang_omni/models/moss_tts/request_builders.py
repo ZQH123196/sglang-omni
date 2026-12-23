@@ -18,6 +18,12 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from transformers import PretrainedConfig
 
+from sglang_omni.models.moss_tts.continuation import (
+    CONTINUATION_PREFIX_STREAM_KEY,
+    MossReferenceAudio,
+    MossTTSMode,
+    resolve_moss_tts_mode,
+)
 from sglang_omni.models.moss_tts.hf_loading import (
     MossAudioReference,
     MossDelayReferences,
@@ -254,17 +260,52 @@ def normalize_moss_tts_inputs(inputs: object) -> tuple[str, list[dict[str, objec
 def resolve_moss_reference(
     references: list[dict[str, object]],
     tts_params: Mapping[str, object],
-) -> tuple[object, str | None]:
+) -> tuple[MossReferenceAudio | None, str | None]:
     reference = references[0] if references else {}
-    ref_audio = (
-        reference.get("audio_path")
-        or reference.get("ref_audio")
-        or reference.get("audio")
-        or audio_data_uri_from_reference(reference)
-        or tts_params.get("ref_audio")
-    )
-    ref_text = reference.get("text") or tts_params.get("ref_text")
-    return ref_audio, str(ref_text) if ref_text is not None else None
+    ref_audio: MossReferenceAudio | None = None
+    for field_name in ("audio_path", "ref_audio", "audio"):
+        candidate = reference.get(field_name)
+        if isinstance(candidate, torch.Tensor):
+            ref_audio = candidate
+            break
+        elif isinstance(candidate, (str, os.PathLike)) and candidate:
+            ref_audio = candidate
+            break
+        else:
+            pass
+    if ref_audio is None:
+        data_uri = audio_data_uri_from_reference(reference)
+        if isinstance(data_uri, str) and data_uri:
+            ref_audio = data_uri
+        else:
+            pass
+    else:
+        pass
+    if ref_audio is None:
+        candidate = tts_params.get("ref_audio")
+        if isinstance(candidate, torch.Tensor):
+            ref_audio = candidate
+        elif isinstance(candidate, (str, os.PathLike)) and candidate:
+            ref_audio = candidate
+        else:
+            pass
+    else:
+        pass
+    ref_text: str | None = None
+    reference_text = reference.get("text")
+    if isinstance(reference_text, str) and reference_text:
+        ref_text = reference_text
+    else:
+        pass
+    if ref_text is None:
+        parameter_text = tts_params.get("ref_text")
+        if isinstance(parameter_text, str) and parameter_text:
+            ref_text = parameter_text
+        else:
+            pass
+    else:
+        pass
+    return ref_audio, ref_text
 
 
 def resolve_optional_text(value: object) -> str | None:
@@ -526,9 +567,14 @@ def build_processor_message(
     state: MossTTSState,
     reference_encoder: MossReferenceEncoder | None = None,
 ) -> MossUserMessage:
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
+    else:
+        pass
     reference = reference_for_processor(
         processor,
-        state.ref_audio,
+        reference_audio,
         reference_encoder,
     )
     return processor.build_user_message(
@@ -540,6 +586,52 @@ def build_processor_message(
     )
 
 
+def build_processor_conversation(
+    processor: MossRequestProcessor[MossDelayReferences],
+    state: MossTTSState,
+    *,
+    mode: MossTTSMode,
+    reference_encoder: MossReferenceEncoder | None = None,
+) -> tuple[list[list[MossUserMessage]], torch.Tensor | None]:
+    if mode == "generation":
+        message = build_processor_message(processor, state, reference_encoder)
+        return [[message]], None
+    else:
+        pass
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
+    else:
+        pass
+    reference = reference_for_processor(
+        processor,
+        reference_audio,
+        reference_encoder,
+    )
+    if not reference:
+        raise ValueError("mode='continuation' requires ref_audio")
+    else:
+        pass
+    reference_codes = reference[0]
+    if not isinstance(reference_codes, torch.Tensor):
+        raise ValueError(
+            "mode='continuation' requires encoded reference audio tensor codes"
+        )
+    else:
+        pass
+    user_message = processor.build_user_message(
+        text=f"{state.ref_text or ''}{state.text}",
+        reference=None,
+        instruction=state.instructions,
+        tokens=state.token_count,
+        language=state.language,
+    )
+    assistant_message = processor.build_assistant_message(
+        audio_codes_list=[reference_codes]
+    )
+    return [[user_message, assistant_message]], reference_codes
+
+
 def prepare_moss_tts_request(
     payload: StagePayload,
     *,
@@ -547,8 +639,43 @@ def prepare_moss_tts_request(
     reference_encoder: MossReferenceEncoder | None = None,
 ) -> MossTTSPreparedRequest:
     state = build_moss_tts_state(payload)
-    message = build_processor_message(processor, state, reference_encoder)
-    batch = processor([[message]], mode="generation")
+    metadata = payload.request.metadata
+    tts_params = metadata.get("tts_params") if isinstance(metadata, dict) else None
+    if not isinstance(tts_params, dict):
+        tts_params = {}
+    else:
+        pass
+    params = payload.request.params
+    if not isinstance(params, dict):
+        params = {}
+    else:
+        pass
+    raw_mode = tts_params.get("mode")
+    if raw_mode is None:
+        raw_mode = params.get("mode")
+    else:
+        pass
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        raise ValueError("mode must be 'continuation' or 'generation'")
+    else:
+        pass
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
+    else:
+        pass
+    mode = resolve_moss_tts_mode(raw_mode, reference_audio, state.ref_text)
+    conversation, reference_codes = build_processor_conversation(
+        processor,
+        state,
+        mode=mode,
+        reference_encoder=reference_encoder,
+    )
+    batch = processor(conversation, mode=mode)
+    if mode == "continuation" and reference_codes is not None:
+        state.prefix_audio_frames = int(reference_codes.shape[0])
+    else:
+        pass
     input_rows = batch["input_ids"]
     if input_rows.ndim != 3 or int(input_rows.shape[0]) != 1:
         raise ValueError(
@@ -673,6 +800,11 @@ def moss_stream_metadata(
             data.state.sample_rate or getattr(config, "sampling_rate", 0) or 24000
         ),
     }
+    prefix_audio_frames = int(data.state.prefix_audio_frames)
+    if prefix_audio_frames > 0:
+        metadata["prefix_audio_frames"] = prefix_audio_frames
+    else:
+        pass
     params = getattr(getattr(data.stage_payload, "request", None), "params", None)
     if (
         isinstance(params, dict)
@@ -686,45 +818,53 @@ def moss_stream_metadata(
     return metadata
 
 
+def collect_moss_prefix_stream_rows(
+    data: MossTTSSGLangRequestData,
+) -> list[torch.Tensor]:
+    if data.stream_prefix_scanned:
+        return []
+    else:
+        pass
+    config = data.model_config
+    rows: list[torch.Tensor] = []
+    prefix = data.assistant_prefix_rows
+    if isinstance(prefix, torch.Tensor) and prefix.ndim == 2:
+        for row in prefix.unbind(0):
+            token = int(row[0].item())
+            if token == int(config.audio_start_token_id):
+                data.stream_audio_active = True
+                data.stream_audio_ended = False
+                continue
+            else:
+                pass
+            if token == int(config.audio_end_token_id):
+                data.stream_audio_active = False
+                data.stream_audio_ended = True
+                continue
+            else:
+                pass
+            if not data.stream_audio_active and token == int(
+                config.audio_assistant_gen_slot_token_id
+            ):
+                data.stream_audio_active = True
+            else:
+                pass
+            if data.stream_audio_active and not data.stream_audio_ended:
+                rows.append(row[1:].detach().clone())
+            else:
+                pass
+    else:
+        pass
+    data.stream_prefix_scanned = True
+    return rows
+
+
 def collect_moss_stream_rows(
     data: MossTTSSGLangRequestData,
     req_output: RequestOutput | None,
 ) -> list[torch.Tensor]:
     config = data.model_config
-    rows: list[torch.Tensor] = []
-
-    if not data.stream_prefix_scanned:
-        prefix = data.assistant_prefix_rows
-        if isinstance(prefix, torch.Tensor) and prefix.ndim == 2:
-            for row in prefix.unbind(0):
-                token = int(row[0].item())
-                if token == int(config.audio_start_token_id):
-                    data.stream_audio_active = True
-                    data.stream_audio_ended = False
-                    continue
-                else:
-                    pass
-                if token == int(config.audio_end_token_id):
-                    data.stream_audio_active = False
-                    data.stream_audio_ended = True
-                    continue
-                else:
-                    pass
-                if not data.stream_audio_active and token == int(
-                    config.audio_assistant_gen_slot_token_id
-                ):
-                    data.stream_audio_active = True
-                else:
-                    pass
-                if data.stream_audio_active and not data.stream_audio_ended:
-                    rows.append(row[1:].detach().clone())
-                else:
-                    pass
-        else:
-            pass
-        data.stream_prefix_scanned = True
-    else:
-        pass
+    rows = collect_moss_prefix_stream_rows(data)
 
     output_rows = data.output_rows
     start = min(int(data.stream_output_row_count), len(output_rows))
@@ -768,6 +908,35 @@ def make_moss_tts_stream_output_builder() -> (
 ):
     """Build incremental delayed-code chunks for streaming requests."""
 
+    def build_stream_message(
+        request_id: str,
+        data: MossTTSSGLangRequestData,
+        rows: list[torch.Tensor],
+        *,
+        prefix_chunk: bool,
+    ) -> OutgoingMessage:
+        n_vq = int(rows[0].shape[0])
+        if n_vq <= 0 or any(int(row.shape[0]) != n_vq for row in rows):
+            raise RuntimeError("MOSS-TTS stream rows have inconsistent codebook widths")
+        else:
+            pass
+        row_index = int(data.stream_row_count)
+        data.stream_row_count += len(rows)
+        chunk = rows[0] if len(rows) == 1 else torch.stack(rows, dim=0)
+        metadata = moss_stream_metadata(data, n_vq=n_vq)
+        metadata["row_index"] = row_index
+        if prefix_chunk:
+            metadata[CONTINUATION_PREFIX_STREAM_KEY] = True
+        else:
+            pass
+        return OutgoingMessage(
+            request_id=request_id,
+            type="stream",
+            target="vocoder",
+            data=chunk,
+            metadata=metadata,
+        )
+
     def stream_output_builder(
         request_id: str,
         data: MossTTSSGLangRequestData,
@@ -779,31 +948,35 @@ def make_moss_tts_stream_output_builder() -> (
         else:
             pass
 
+        messages: list[OutgoingMessage] = []
+        if int(data.state.prefix_audio_frames) > 0 and not data.stream_prefix_scanned:
+            prefix_rows = collect_moss_prefix_stream_rows(data)
+            if prefix_rows:
+                messages.append(
+                    build_stream_message(
+                        request_id,
+                        data,
+                        prefix_rows,
+                        prefix_chunk=True,
+                    )
+                )
+            else:
+                pass
+        else:
+            pass
         rows = collect_moss_stream_rows(data, req_output)
-        if not rows:
-            return []
-        else:
-            pass
-        n_vq = int(rows[0].shape[0])
-        if n_vq <= 0 or any(int(row.shape[0]) != n_vq for row in rows):
-            raise RuntimeError("MOSS-TTS stream rows have inconsistent codebook widths")
-        else:
-            pass
-
-        row_index = int(data.stream_row_count)
-        data.stream_row_count += len(rows)
-        chunk = rows[0] if len(rows) == 1 else torch.stack(rows, dim=0)
-        metadata = moss_stream_metadata(data, n_vq=n_vq)
-        metadata["row_index"] = row_index
-        return [
-            OutgoingMessage(
-                request_id=request_id,
-                type="stream",
-                target="vocoder",
-                data=chunk,
-                metadata=metadata,
+        if rows:
+            messages.append(
+                build_stream_message(
+                    request_id,
+                    data,
+                    rows,
+                    prefix_chunk=False,
+                )
             )
-        ]
+        else:
+            pass
+        return messages
 
     return stream_output_builder
 

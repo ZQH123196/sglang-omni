@@ -1336,9 +1336,7 @@ def test_moss_local_pipeline_config_exposes_audio_tokenizer_override() -> None:
         == "/models/MOSS-Audio-Tokenizer-v2"
     )
 
-    default = MossTTSLocalPipelineConfig(
-        model_path="OpenMOSS-Team/moss-local-test"
-    )
+    default = MossTTSLocalPipelineConfig(model_path="OpenMOSS-Team/moss-local-test")
     assert "codec_model_path" not in default.stage_factory_kwargs("preprocessing")
     assert "codec_model_path" not in default.stage_factory_kwargs("vocoder")
     with pytest.raises(ValueError, match="audio_tokenizer_name_or_path"):
@@ -1849,8 +1847,10 @@ def test_post_process_outputs_keeps_stream_rows_device_native():
     data = types.SimpleNamespace(
         req=types.SimpleNamespace(),
         output_rows=[],
+        state=types.SimpleNamespace(prefix_audio_codes=None),
         stream_metadata={"modality": "audio"},
         stream_first_batch_sent=False,
+        stream_prefix_sent=False,
     )
     sched_output = types.SimpleNamespace(
         requests=[types.SimpleNamespace(request_id="r0", data=data)],
@@ -1928,8 +1928,10 @@ def test_post_process_outputs_batches_stream_transport_rows():
     data = types.SimpleNamespace(
         req=types.SimpleNamespace(),
         output_rows=[],
+        state=types.SimpleNamespace(prefix_audio_codes=None),
         stream_metadata={"stream": True, "modality": "audio_codes", "n_vq": N_VQ},
         stream_first_batch_sent=False,
+        stream_prefix_sent=False,
     )
     sched_output = types.SimpleNamespace(
         requests=[types.SimpleNamespace(request_id="r0", data=data)],
@@ -1992,8 +1994,10 @@ def test_on_request_finished_flushes_stream_tail_without_end_token():
     data = types.SimpleNamespace(
         req=types.SimpleNamespace(),
         output_rows=[],
+        state=types.SimpleNamespace(prefix_audio_codes=None),
         stream_metadata={"stream": True, "modality": "audio_codes", "n_vq": N_VQ},
         stream_first_batch_sent=False,
+        stream_prefix_sent=False,
     )
     sched_output = types.SimpleNamespace(
         requests=[types.SimpleNamespace(request_id="r0", data=data)],

@@ -19,6 +19,9 @@ from sglang_omni.models.moss_tts.audio_tokenizer import (
     MossAudioVocoder,
     codec_autocast_enabled,
 )
+from sglang_omni.models.moss_tts.continuation import (
+    trim_continuation_prefix_from_segments,
+)
 from sglang_omni.models.moss_tts.delay_pattern import split_moss_audio_segments
 from sglang_omni.models.moss_tts.payload_types import (
     MossTTSState,
@@ -366,10 +369,14 @@ class MossTTSVocoder(BatchVocoderBase[MossTTSState, torch.Tensor]):
         audio_pad_code = resolve_moss_audio_pad_code(
             getattr(self.processor, "model_config", None)
         )
+        prefix_frame_count = int(state.prefix_audio_frames)
+        code_trim_frames = (
+            0 if prefix_frame_count > 0 else int(state.assistant_start_length)
+        )
         segments = split_moss_audio_segments(
             delayed_codes,
             audio_pad_code=audio_pad_code,
-            assistant_start_length=int(state.assistant_start_length),
+            assistant_start_length=code_trim_frames,
         )
         decoded = self.decode_segments(segments)
         if not decoded:
@@ -379,6 +386,17 @@ class MossTTSVocoder(BatchVocoderBase[MossTTSState, torch.Tensor]):
         waveforms = [
             torch.as_tensor(wav).detach().reshape(-1).to("cpu") for wav in decoded
         ]
+        waveforms = trim_continuation_prefix_from_segments(
+            waveforms,
+            [int(segment.shape[0]) for segment in segments],
+            prefix_frame_count,
+        )
+        if not waveforms:
+            raise RuntimeError(
+                "MOSS-TTS vocoder decoded no new audio after prefix trim"
+            )
+        else:
+            pass
         waveform = join_waveforms(waveforms)
         return waveform, self.resolve_sample_rate(state)
 
@@ -475,15 +493,21 @@ class MossTTSVocoder(BatchVocoderBase[MossTTSState, torch.Tensor]):
             getattr(self.processor, "model_config", None)
         )
         request_segments: list[list[int]] = [[] for _ in items]
+        request_segment_frames: list[list[int]] = [[] for _ in items]
         flat_segments: list[torch.Tensor] = []
         for request_index, (state, delayed_codes) in enumerate(items):
+            prefix_frame_count = int(state.prefix_audio_frames)
+            code_trim_frames = (
+                0 if prefix_frame_count > 0 else int(state.assistant_start_length)
+            )
             segments = split_moss_audio_segments(
                 delayed_codes.to(dtype=torch.long),
                 audio_pad_code=audio_pad_code,
-                assistant_start_length=int(state.assistant_start_length),
+                assistant_start_length=code_trim_frames,
             )
             for segment in segments:
                 request_segments[request_index].append(len(flat_segments))
+                request_segment_frames[request_index].append(int(segment.shape[0]))
                 flat_segments.append(segment)
 
         if any(not indices for indices in request_segments):
@@ -511,13 +535,27 @@ class MossTTSVocoder(BatchVocoderBase[MossTTSState, torch.Tensor]):
         else:
             pass
 
-        return [
-            (
-                join_waveforms([decoded_segments[index] for index in indices]),
-                self.resolve_sample_rate(items[request_index][0]),
+        results: list[tuple[torch.Tensor, int]] = []
+        for request_index, indices in enumerate(request_segments):
+            state = items[request_index][0]
+            request_waveforms = trim_continuation_prefix_from_segments(
+                [decoded_segments[index] for index in indices],
+                request_segment_frames[request_index],
+                int(state.prefix_audio_frames),
             )
-            for request_index, indices in enumerate(request_segments)
-        ]
+            if not request_waveforms:
+                raise RuntimeError(
+                    "MOSS-TTS vocoder decoded no new audio after prefix trim"
+                )
+            else:
+                pass
+            results.append(
+                (
+                    join_waveforms(request_waveforms),
+                    self.resolve_sample_rate(state),
+                )
+            )
+        return results
 
     def store_result(
         self,
@@ -527,6 +565,7 @@ class MossTTSVocoder(BatchVocoderBase[MossTTSState, torch.Tensor]):
         sample_rate: int,
     ) -> StagePayload:
         audio_payload = audio_waveform_payload(wav, source_hint="MOSS-TTS")
+        state.prefix_audio_frames = 0
         state.delayed_audio_codes = None
         state.sample_rate = int(sample_rate)
         payload = store_moss_tts_state(payload, state)

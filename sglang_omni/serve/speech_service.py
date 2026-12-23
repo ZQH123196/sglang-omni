@@ -22,6 +22,7 @@ from sglang_omni.client.audio import (
     audio_output_sample_rate_error,
 )
 from sglang_omni.config.schema import MAX_SPEECH_INPUT_CHARS, CustomVoiceConfig
+from sglang_omni.models.moss_tts.continuation import resolve_moss_tts_mode
 from sglang_omni.preprocessing.base import MediaIO
 from sglang_omni.preprocessing.resource_connector import MultiModalResourceConnector
 from sglang_omni.scheduling.streaming_vocoder import INITIAL_CODEC_CHUNK_FRAMES_PARAM
@@ -83,6 +84,7 @@ class TTSParams(RequiredTTSParams, total=False):
     task_type: str
     language: str
     instructions: str
+    mode: str
     ref_audio: str
     ref_text: str
     uploaded_voice_name: str
@@ -268,6 +270,7 @@ class SpeechRequestValidator:
         else:
             pass
         self.validate_batch_defaults(request)
+        self.validate_batch_continuation_modes(request)
         return request
 
     def validate_raw_speech_fields(
@@ -550,6 +553,146 @@ class SpeechRequestValidator:
             )
         else:
             pass
+        if request.mode == "continuation":
+            resolved_ref_audio: str | None = None
+            resolved_ref_text: str | None = None
+            if request.references:
+                if prepared_references.reference_descriptors:
+                    first_reference = prepared_references.reference_descriptors[0]
+                    candidate_ref_audio = (
+                        first_reference.get("audio_path")
+                        or first_reference.get("ref_audio")
+                        or first_reference.get("audio")
+                        or first_reference.get("data")
+                    )
+                    if isinstance(candidate_ref_audio, str):
+                        resolved_ref_audio = candidate_ref_audio
+                    else:
+                        pass
+                    reference_text = first_reference.get("text")
+                    if isinstance(reference_text, str) and reference_text:
+                        resolved_ref_text = reference_text
+                    else:
+                        pass
+                else:
+                    pass
+            else:
+                resolved_ref_audio = request.ref_audio
+                resolved_ref_text = request.ref_text
+                if prepared_references.reference_descriptors:
+                    first_reference = prepared_references.reference_descriptors[0]
+                    candidate_ref_audio = (
+                        first_reference.get("audio_path")
+                        or first_reference.get("ref_audio")
+                        or first_reference.get("audio")
+                        or first_reference.get("data")
+                    )
+                    if isinstance(candidate_ref_audio, str):
+                        resolved_ref_audio = candidate_ref_audio
+                    else:
+                        pass
+                    reference_text = first_reference.get("text")
+                    if isinstance(reference_text, str) and reference_text:
+                        resolved_ref_text = reference_text
+                    else:
+                        pass
+                else:
+                    pass
+            try:
+                resolve_moss_tts_mode(
+                    request.mode,
+                    resolved_ref_audio,
+                    resolved_ref_text,
+                )
+            except ValueError as exc:
+                raise bad_request(str(exc), param="mode") from exc
+        else:
+            pass
+
+    def batch_continuation_reference_fields(
+        self, payload: Mapping[str, object]
+    ) -> tuple[str | None, str | None]:
+        reference_audio: str | None = None
+        reference_text: str | None = None
+        references = payload.get("references")
+        has_references = isinstance(references, list) and bool(references)
+        if not has_references:
+            ref_audio = payload.get("ref_audio")
+            if isinstance(ref_audio, str):
+                reference_audio = ref_audio
+            else:
+                pass
+            ref_text = payload.get("ref_text")
+            if isinstance(ref_text, str):
+                reference_text = ref_text
+            else:
+                pass
+        else:
+            pass
+        if has_references:
+            first_reference = references[0]
+            if isinstance(first_reference, Mapping):
+                for field_name in ("audio_path", "ref_audio", "audio", "data"):
+                    candidate_audio = first_reference.get(field_name)
+                    if isinstance(candidate_audio, str) and candidate_audio:
+                        reference_audio = candidate_audio
+                        break
+                    else:
+                        pass
+                candidate_text = first_reference.get("text")
+                if isinstance(candidate_text, str) and candidate_text:
+                    reference_text = candidate_text
+                else:
+                    pass
+            else:
+                pass
+        else:
+            pass
+        if (
+            reference_audio is None
+            and not has_references
+            and self.voice_store is not None
+            and self.supports_uploaded_voice_references
+        ):
+            voice = payload.get("voice")
+            if isinstance(voice, str) and voice and voice.lower() != "default":
+                uploaded_voice = self.voice_store.resolve_reference(voice)
+                if uploaded_voice is not None:
+                    reference_audio = uploaded_voice.ref_audio
+                    if uploaded_voice.voice.ref_text:
+                        reference_text = uploaded_voice.voice.ref_text
+                    else:
+                        pass
+                else:
+                    pass
+            else:
+                pass
+        else:
+            pass
+        return reference_audio, reference_text
+
+    def validate_batch_continuation_modes(
+        self, batch: CreateSpeechBatchRequest
+    ) -> None:
+        batch_payload = batch.model_dump(exclude={"items"}, exclude_none=True)
+        for item in batch.items:
+            payload = dict(batch_payload)
+            payload.update(item.model_dump(exclude_none=True))
+            if payload.get("mode") != "continuation":
+                continue
+            else:
+                pass
+            reference_audio, reference_text = self.batch_continuation_reference_fields(
+                payload
+            )
+            try:
+                resolve_moss_tts_mode(
+                    "continuation",
+                    reference_audio,
+                    reference_text,
+                )
+            except ValueError as exc:
+                raise bad_request(str(exc), param="mode") from exc
 
     def prepare_reference_fields(
         self, request: CreateSpeechRequest
@@ -970,6 +1113,7 @@ class SpeechRequestValidator:
             "task_type",
             "language",
             "instructions",
+            "mode",
             "ref_audio",
             "ref_text",
         ):
@@ -1199,6 +1343,10 @@ def build_tts_params(
         pass
     if request.instructions is not None:
         tts_params["instructions"] = request.instructions
+    else:
+        pass
+    if request.mode is not None:
+        tts_params["mode"] = request.mode
     else:
         pass
     if request.ref_audio is not None:

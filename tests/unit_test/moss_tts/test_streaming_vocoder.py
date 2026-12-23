@@ -15,6 +15,7 @@ from sglang_omni.models.moss_tts.audio_tokenizer import (
     MossAudioVocoder,
 )
 from sglang_omni.models.moss_tts.codec_session import CodecStreamSession
+from sglang_omni.models.moss_tts.continuation import CONTINUATION_PREFIX_STREAM_KEY
 from sglang_omni.models.moss_tts.payload_types import MossTTSState
 from sglang_omni.models.moss_tts.request_builders import (
     MossTTSSGLangRequestData,
@@ -129,11 +130,14 @@ def apply_delay_pattern(raw_codes: torch.Tensor) -> torch.Tensor:
     return delayed
 
 
-def make_payload(request_id: str, delayed: torch.Tensor) -> StagePayload:
+def make_payload(
+    request_id: str, delayed: torch.Tensor, *, prefix_audio_frames: int = 0
+) -> StagePayload:
     state = MossTTSState(
         delayed_audio_codes=delayed,
         prompt_tokens=2,
         completion_tokens=int(delayed.shape[0]),
+        prefix_audio_frames=prefix_audio_frames,
     )
     return StagePayload(
         request_id=request_id,
@@ -142,18 +146,33 @@ def make_payload(request_id: str, delayed: torch.Tensor) -> StagePayload:
     )
 
 
-def item(data: torch.Tensor, chunk_id: int = 0) -> StreamItem:
+def item(
+    data: torch.Tensor,
+    chunk_id: int = 0,
+    *,
+    prefix_audio_frames: int | None = None,
+    prefix_chunk: bool = False,
+) -> StreamItem:
+    metadata: dict[str, object] = {
+        "modality": "audio_codes",
+        "stream": True,
+        "n_vq": N_VQ,
+        "audio_pad_code": PAD,
+        "sample_rate": 24000,
+    }
+    if prefix_audio_frames is not None:
+        metadata["prefix_audio_frames"] = prefix_audio_frames
+    else:
+        pass
+    if prefix_chunk:
+        metadata[CONTINUATION_PREFIX_STREAM_KEY] = True
+    else:
+        pass
     return StreamItem(
         chunk_id=chunk_id,
         data=data,
         from_stage="tts_engine",
-        metadata={
-            "modality": "audio_codes",
-            "stream": True,
-            "n_vq": N_VQ,
-            "audio_pad_code": PAD,
-            "sample_rate": 24000,
-        },
+        metadata=metadata,
     )
 
 
@@ -216,6 +235,226 @@ def test_stream_builder_emits_prefix_and_only_new_audio_rows() -> None:
 
     data.output_rows.append(torch.tensor([11, 99, 99]))
     assert builder("req", data, RequestOutput("req", data=11)) == []
+
+
+def test_continuation_stream_builder_separates_prefix_and_generated_rows() -> None:
+    config = SimpleNamespace(
+        audio_start_token_id=10,
+        audio_end_token_id=11,
+        audio_assistant_gen_slot_token_id=12,
+        audio_pad_code=99,
+        audio_vocab_size=99,
+        sampling_rate=24000,
+    )
+    payload = StagePayload(
+        request_id="req",
+        request=OmniRequest(inputs="hello", params={"stream": True}),
+        data={},
+    )
+    data = MossTTSSGLangRequestData(
+        stage_payload=payload,
+        state=MossTTSState(prefix_audio_frames=1),
+        model_config=config,
+        assistant_prefix_rows=torch.tensor(
+            [[1, 99, 99], [10, 99, 99], [12, 1, 99]], dtype=torch.long
+        ),
+        output_rows=[torch.tensor([12, 2, 3])],
+    )
+    builder = make_moss_tts_stream_output_builder()
+
+    messages = builder("req", data, RequestOutput("req", data=12))
+
+    assert len(messages) == 2
+    prefix_message, generated_message = messages
+    assert prefix_message.data.tolist() == [1, 99]
+    assert prefix_message.metadata[CONTINUATION_PREFIX_STREAM_KEY] is True
+    assert prefix_message.metadata["prefix_audio_frames"] == 1
+    assert prefix_message.metadata["row_index"] == 0
+    assert generated_message.data.tolist() == [2, 3]
+    assert CONTINUATION_PREFIX_STREAM_KEY not in generated_message.metadata
+    assert generated_message.metadata["prefix_audio_frames"] == 1
+    assert generated_message.metadata["row_index"] == 1
+    assert builder("req", data, RequestOutput("req", data=12)) == []
+
+
+def test_continuation_streaming_trim_prefix_audio() -> None:
+    prefix_codes = torch.tensor(
+        [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+        dtype=torch.long,
+    )
+    generated_codes = torch.tensor(
+        [[10, 11, 12], [13, 14, 15], [16, 17, 18], [19, 20, 21]],
+        dtype=torch.long,
+    )
+    combined_codes = torch.cat([prefix_codes, generated_codes], dim=0)
+    delayed = apply_delay_pattern(combined_codes)
+    prefix_frame_count = int(prefix_codes.shape[0])
+    prefix_row_count = prefix_frame_count + N_VQ - 1
+    prefix_rows = delayed[:prefix_row_count]
+    generated_rows = delayed[prefix_row_count:]
+    expected = reference_waveform(combined_codes)[
+        prefix_frame_count * SAMPLES_PER_FRAME :
+    ]
+    scheduler, _ = make_scheduler(stream_chunk_frames=2, initial_chunk_frames=2)
+
+    scheduler.handle_streaming_new_request(
+        "req",
+        make_payload("req", delayed, prefix_audio_frames=prefix_frame_count),
+    )
+    for index, row in enumerate(prefix_rows):
+        scheduler.handle_stream_chunk(
+            "req",
+            item(
+                row,
+                index,
+                prefix_audio_frames=prefix_frame_count,
+                prefix_chunk=True,
+            ),
+        )
+    for offset, row in enumerate(generated_rows):
+        scheduler.handle_stream_chunk(
+            "req",
+            item(
+                row,
+                len(prefix_rows) + offset,
+                prefix_audio_frames=prefix_frame_count,
+            ),
+        )
+    scheduler.handle_stream_done("req")
+
+    messages = drain(scheduler)
+    actual = streamed_audio(messages)
+    np.testing.assert_array_equal(actual, expected.numpy())
+    assert len(actual) == int(generated_codes.shape[0]) * SAMPLES_PER_FRAME
+
+
+def test_slot_starved_continuation_joins_prefix_and_trims_samples() -> None:
+    scheduler, _ = make_scheduler(
+        stream_slots=1,
+        stream_chunk_frames=2,
+        initial_chunk_frames=2,
+    )
+    prefix_a = torch.tensor(
+        [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+        dtype=torch.long,
+    )
+    generated_a = torch.tensor(
+        [[10, 11, 12], [13, 14, 15], [16, 17, 18], [19, 20, 21], [22, 23, 24]],
+        dtype=torch.long,
+    )
+    combined_a = torch.cat([prefix_a, generated_a], dim=0)
+    delayed_a = apply_delay_pattern(combined_a)
+    prefix_a_frames = int(prefix_a.shape[0])
+    split_a = prefix_a_frames + N_VQ - 1
+    scheduler.handle_streaming_new_request(
+        "a",
+        make_payload("a", delayed_a, prefix_audio_frames=prefix_a_frames),
+    )
+    for index, row in enumerate(delayed_a[:split_a]):
+        scheduler.handle_stream_chunk(
+            "a",
+            item(
+                row,
+                index,
+                prefix_audio_frames=prefix_a_frames,
+                prefix_chunk=True,
+            ),
+        )
+    for offset, row in enumerate(delayed_a[split_a:]):
+        scheduler.handle_stream_chunk(
+            "a",
+            item(
+                row,
+                split_a + offset,
+                prefix_audio_frames=prefix_a_frames,
+            ),
+        )
+    assert scheduler.session is not None
+    assert scheduler.session.stream_slots_in_use == {0}
+
+    prefix_b = torch.tensor([[31, 32, 33], [34, 35, 36]], dtype=torch.long)
+    generated_b = torch.tensor(
+        [[41, 42, 43], [44, 45, 46], [47, 48, 49], [51, 52, 53]],
+        dtype=torch.long,
+    )
+    combined_b = torch.cat([prefix_b, generated_b], dim=0)
+    delayed_b = apply_delay_pattern(combined_b)
+    prefix_b_frames = int(prefix_b.shape[0])
+    split_b = prefix_b_frames + N_VQ - 1
+    scheduler.handle_streaming_new_request(
+        "b",
+        make_payload("b", delayed_b, prefix_audio_frames=prefix_b_frames),
+    )
+    for index, row in enumerate(delayed_b[:split_b]):
+        scheduler.handle_stream_chunk(
+            "b",
+            item(
+                row,
+                index,
+                prefix_audio_frames=prefix_b_frames,
+                prefix_chunk=True,
+            ),
+        )
+    for offset, row in enumerate(delayed_b[split_b:]):
+        scheduler.handle_stream_chunk(
+            "b",
+            item(
+                row,
+                split_b + offset,
+                prefix_audio_frames=prefix_b_frames,
+            ),
+        )
+    b_state = scheduler.stream_states["b"]
+    assert b_state.slot is None
+    assert len(b_state.prefix_pending) == prefix_b_frames
+    assert len(b_state.pending) == int(generated_b.shape[0])
+
+    scheduler.handle_stream_done("b")
+    messages_b = drain(scheduler)
+    assert all(message.type != "error" for message in messages_b)
+    assert scheduler.session.stream_slots_in_use == {0}
+    expected_b = reference_waveform(combined_b)[prefix_b_frames * SAMPLES_PER_FRAME :]
+    np.testing.assert_array_equal(streamed_audio(messages_b, "b"), expected_b.numpy())
+    assert len(streamed_audio(messages_b, "b")) == (
+        int(generated_b.shape[0]) * SAMPLES_PER_FRAME
+    )
+    result_b = next(
+        message
+        for message in messages_b
+        if message.type == "result" and message.request_id == "b"
+    )
+    assert "prefix_audio_frames" not in result_b.data.data
+
+    scheduler.handle_stream_done("a")
+    messages = messages_b + drain(scheduler)
+    assert all(message.type != "error" for message in messages)
+    expected_a = reference_waveform(combined_a)[prefix_a_frames * SAMPLES_PER_FRAME :]
+    np.testing.assert_array_equal(streamed_audio(messages, "a"), expected_a.numpy())
+
+
+def test_continuation_result_clears_prefix_audio_frames() -> None:
+    scheduler, _ = make_scheduler()
+    prefix_codes = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.long)
+    generated_codes = torch.tensor(
+        [[7, 8, 9], [10, 11, 12], [13, 14, 15]], dtype=torch.long
+    )
+    combined = torch.cat([prefix_codes, generated_codes], dim=0)
+    delayed = apply_delay_pattern(combined)
+    payload = make_payload(
+        "offline-cont",
+        delayed,
+        prefix_audio_frames=int(prefix_codes.shape[0]),
+    )
+
+    result = asyncio.run(scheduler.vocode_payload(payload))
+
+    assert "prefix_audio_frames" not in result.data
+    assert "delayed_audio_codes" not in result.data
+    actual = np.frombuffer(result.data["audio_waveform"], dtype=np.float32)
+    expected = reference_waveform(combined)[
+        int(prefix_codes.shape[0]) * SAMPLES_PER_FRAME :
+    ]
+    np.testing.assert_array_equal(actual, expected.numpy())
 
 
 def test_streaming_matches_per_segment_offline_decode() -> None:

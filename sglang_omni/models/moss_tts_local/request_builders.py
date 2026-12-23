@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -15,6 +16,11 @@ from transformers import PretrainedConfig
 
 from sglang_omni.models.moss_tts.audio_tokenizer import (
     _STREAMING_ROPE_CACHE_DURATION_SECONDS,
+)
+from sglang_omni.models.moss_tts.continuation import (
+    MossReferenceAudio,
+    MossTTSMode,
+    resolve_moss_tts_mode,
 )
 from sglang_omni.models.moss_tts.hf_loading import (
     MossLocalReferences,
@@ -89,6 +95,7 @@ class MossTTSLocalSGLangRequestData(ARRequestData):
     stream_metadata: dict[str, object] | None = None
     stream_pending_rows: list[torch.Tensor] = field(default_factory=list)
     stream_first_batch_sent: bool = False
+    stream_prefix_sent: bool = False
 
 
 @dataclass
@@ -283,17 +290,38 @@ def build_generation_kwargs(
     return generation_kwargs
 
 
+def reference_for_local_processor(
+    processor: MossRequestProcessor[MossLocalReferences],
+    ref_audio: MossReferenceAudio | None,
+    reference_encoder: MossReferenceEncoder | None = None,
+) -> MossLocalReferences | None:
+    if reference_encoder is not None:
+        if isinstance(ref_audio, os.PathLike):
+            audio_path = os.fsdecode(ref_audio)
+        else:
+            audio_path = ref_audio
+        if isinstance(audio_path, str):
+            return [reference_encoder.encode(audio_path)]
+        else:
+            pass
+    else:
+        pass
+    return reference_for_processor(processor, ref_audio)
+
+
 def build_processor_message(
     processor: MossRequestProcessor[MossLocalReferences],
     state: MossTTSLocalState,
     reference_encoder: MossReferenceEncoder | None = None,
 ) -> MossUserMessage:
-    ref_audio = state.ref_audio
-    reference: MossLocalReferences | None
-    if reference_encoder is not None and isinstance(ref_audio, str):
-        reference = [reference_encoder.encode(ref_audio)]
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
     else:
-        reference = reference_for_processor(processor, ref_audio)
+        pass
+    reference = reference_for_local_processor(
+        processor, reference_audio, reference_encoder
+    )
     return processor.build_user_message(
         text=state.text,
         reference=reference,
@@ -303,6 +331,49 @@ def build_processor_message(
     )
 
 
+def build_processor_conversation(
+    processor: MossRequestProcessor[MossLocalReferences],
+    state: MossTTSLocalState,
+    *,
+    mode: MossTTSMode,
+    reference_encoder: MossReferenceEncoder | None = None,
+) -> tuple[list[list[MossUserMessage]], torch.Tensor | None]:
+    if mode == "generation":
+        return [[build_processor_message(processor, state, reference_encoder)]], None
+    else:
+        pass
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
+    else:
+        pass
+    reference = reference_for_local_processor(
+        processor, reference_audio, reference_encoder
+    )
+    if not reference:
+        raise ValueError("mode='continuation' requires ref_audio")
+    else:
+        pass
+    reference_codes = reference[0]
+    if not isinstance(reference_codes, torch.Tensor):
+        raise ValueError(
+            "mode='continuation' requires encoded reference audio tensor codes"
+        )
+    else:
+        pass
+    user_message = processor.build_user_message(
+        text=f"{state.ref_text or ''}{state.text}",
+        reference=None,
+        instruction=state.instructions,
+        tokens=state.token_count,
+        language=state.language,
+    )
+    assistant_message = processor.build_assistant_message(
+        audio_codes_list=[reference_codes]
+    )
+    return [[user_message, assistant_message]], reference_codes
+
+
 def prepare_moss_tts_local_request(
     payload: StagePayload,
     *,
@@ -310,8 +381,46 @@ def prepare_moss_tts_local_request(
     reference_encoder: MossReferenceEncoder | None = None,
 ) -> MossTTSLocalPreparedRequest:
     state = build_moss_tts_local_state(payload)
-    message = build_processor_message(processor, state, reference_encoder)
-    batch = processor([[message]], mode="generation")
+    metadata = payload.request.metadata
+    tts_params = metadata.get("tts_params") if isinstance(metadata, dict) else None
+    if not isinstance(tts_params, dict):
+        tts_params = {}
+    else:
+        pass
+    params = payload.request.params
+    if not isinstance(params, dict):
+        params = {}
+    else:
+        pass
+    raw_mode = tts_params.get("mode")
+    if raw_mode is None:
+        raw_mode = params.get("mode")
+    else:
+        pass
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        raise ValueError("mode must be 'continuation' or 'generation'")
+    else:
+        pass
+    reference_audio: MossReferenceAudio | None = None
+    if isinstance(state.ref_audio, (str, os.PathLike, torch.Tensor)):
+        reference_audio = state.ref_audio
+    else:
+        pass
+    mode = resolve_moss_tts_mode(raw_mode, reference_audio, state.ref_text)
+    conversation, reference_codes = build_processor_conversation(
+        processor,
+        state,
+        mode=mode,
+        reference_encoder=reference_encoder,
+    )
+    batch = processor(conversation, mode=mode)
+    if mode == "continuation" and reference_codes is not None:
+        state.prefix_audio_codes = reference_codes.detach().to(
+            dtype=torch.long, device="cpu"
+        )
+        state.prefix_audio_frames = int(reference_codes.shape[0])
+    else:
+        pass
     input_rows = batch["input_ids"]
     if input_rows.ndim != 3 or int(input_rows.shape[0]) != 1:
         raise ValueError(
@@ -385,6 +494,19 @@ def build_moss_tts_local_stream_metadata(
         metadata[INITIAL_CODEC_CHUNK_FRAMES_PARAM] = params[
             INITIAL_CODEC_CHUNK_FRAMES_PARAM
         ]
+    else:
+        pass
+    payload_data = payload.data
+    if isinstance(payload_data, dict):
+        prefix_audio_frames = payload_data.get("prefix_audio_frames")
+        if (
+            isinstance(prefix_audio_frames, int)
+            and not isinstance(prefix_audio_frames, bool)
+            and prefix_audio_frames > 0
+        ):
+            metadata["prefix_audio_frames"] = prefix_audio_frames
+        else:
+            pass
     else:
         pass
     return metadata

@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from sglang_omni.models.moss_tts.codec_session import CodecStreamSession
+from sglang_omni.models.moss_tts.continuation import CONTINUATION_PREFIX_STREAM_KEY
 from sglang_omni.models.moss_tts_local import stages
 from sglang_omni.models.moss_tts_local.payload_types import MossTTSLocalState
 from sglang_omni.models.moss_tts_local.request_builders import (
@@ -33,7 +34,7 @@ from sglang_omni.models.moss_tts_local.streaming_vocoder import (
 )
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto import OmniRequest, StagePayload
-from sglang_omni.scheduling.message import IncomingMessage
+from sglang_omni.scheduling.message import IncomingMessage, OutgoingMessage
 from sglang_omni.scheduling.streaming_vocoder import INITIAL_CODEC_CHUNK_FRAMES_PARAM
 
 N_VQ = 4
@@ -312,6 +313,223 @@ def test_stream_metadata_builder() -> None:
         "n_vq": 12,
         INITIAL_CODEC_CHUNK_FRAMES_PARAM: 3,
     }
+
+
+def test_stream_metadata_builder_includes_prefix_frames() -> None:
+    payload = StagePayload(
+        request_id="req",
+        request=OmniRequest(inputs="", params={"stream": True}),
+        data={"prefix_audio_frames": 3},
+    )
+    metadata = build_moss_tts_local_stream_metadata(payload, n_vq=12)
+    assert metadata == {
+        "stream": True,
+        "modality": "audio_codes",
+        "n_vq": 12,
+        "prefix_audio_frames": 3,
+    }
+
+
+def test_flush_stream_prefix_sends_prefix_chunk_before_generated_rows() -> None:
+    from sglang_omni.models.moss_tts_local.model_runner import (
+        MossTTSLocalModelRunner,
+    )
+
+    runner = MossTTSLocalModelRunner.__new__(MossTTSLocalModelRunner)
+    messages: list[OutgoingMessage] = []
+    runner.outbox = SimpleNamespace(put=messages.append)
+    prefix_codes = torch.tensor(
+        [[51, 52, 53, 54], [61, 62, 63, 64]],
+        dtype=torch.long,
+    )
+    generated_rows = make_rows(2, seed=84)
+    metadata: dict[str, Any] = {
+        "stream": True,
+        "modality": "audio_codes",
+        "n_vq": N_VQ,
+    }
+    data = SimpleNamespace(
+        state=SimpleNamespace(prefix_audio_codes=prefix_codes),
+        stream_metadata=metadata,
+        stream_pending_rows=list(generated_rows),
+        stream_first_batch_sent=False,
+        stream_prefix_sent=False,
+    )
+
+    runner.flush_stream_rows("req", data, force=True)
+
+    assert len(messages) == 2
+    prefix_message, generated_message = messages
+    assert prefix_message.request_id == "req"
+    assert prefix_message.type == "stream"
+    assert prefix_message.target == "vocoder"
+    assert prefix_message.metadata[CONTINUATION_PREFIX_STREAM_KEY] is True
+    assert prefix_message.metadata["prefix_audio_frames"] == 2
+    assert tuple(prefix_message.data.shape) == (2, N_VQ + 1)
+    assert torch.all(prefix_message.data[:, 0] == 0)
+    assert torch.equal(prefix_message.data[:, 1:], prefix_codes)
+    assert torch.equal(generated_message.data, generated_rows)
+    assert CONTINUATION_PREFIX_STREAM_KEY not in generated_message.metadata
+    assert data.stream_prefix_sent is True
+
+    data.stream_pending_rows = [generated_rows[0]]
+    runner.flush_stream_rows("req", data, force=True)
+    assert len(messages) == 3
+    assert CONTINUATION_PREFIX_STREAM_KEY not in messages[-1].metadata
+
+
+def test_streaming_continuation_joins_prefix_and_trims_samples(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(
+        monkeypatch,
+        processor,
+        stream_chunk_frames=2,
+        initial_chunk_frames=2,
+    )
+    prefix_codes = torch.tensor(
+        [[51, 52, 53, 54], [61, 62, 63, 64]],
+        dtype=torch.long,
+    )
+    generated_rows = make_rows(5, seed=82)
+    prefix_frame_count = int(prefix_codes.shape[0])
+    prefix_rows = torch.cat(
+        [
+            torch.zeros((prefix_frame_count, 1), dtype=torch.long),
+            prefix_codes,
+        ],
+        dim=1,
+    )
+    prefix_metadata = make_metadata(prefix_audio_frames=prefix_frame_count)
+    prefix_metadata[CONTINUATION_PREFIX_STREAM_KEY] = True
+    generated_metadata = make_metadata(prefix_audio_frames=prefix_frame_count)
+
+    scheduler.handle_stream_chunk(
+        "cont-stream",
+        stream_item(prefix_rows, prefix_metadata, chunk_id=0),
+    )
+    for index, row in enumerate(generated_rows):
+        scheduler.handle_stream_chunk(
+            "cont-stream",
+            stream_item(
+                row,
+                generated_metadata,
+                chunk_id=index + 1,
+            ),
+        )
+    scheduler.handle_stream_done("cont-stream")
+    scheduler.handle_streaming_new_request(
+        "cont-stream", terminal_payload(generated_rows, request_id="cont-stream")
+    )
+
+    messages = drain(scheduler)
+    combined_codes = torch.cat([prefix_codes, generated_rows[:, 1:]], dim=0)
+    expected = reference_waveform(combined_codes)[
+        :, prefix_frame_count * SAMPLES_PER_FRAME :
+    ]
+    actual = concat_stream_audio(messages, "cont-stream")
+    np.testing.assert_array_equal(actual, expected.numpy())
+    assert actual.shape[-1] == int(generated_rows.shape[0]) * SAMPLES_PER_FRAME
+
+
+def test_slot_starved_continuation_joins_prefix_and_trims_samples(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(
+        monkeypatch,
+        processor,
+        stream_slots=1,
+        stream_chunk_frames=4,
+        initial_chunk_frames=2,
+    )
+    prefix_a = make_rows(2, seed=90)[:, 1:]
+    rows_a = make_rows(7, seed=91)
+    prefix_b = make_rows(1, seed=92)[:, 1:]
+    rows_b = make_rows(5, seed=93)
+
+    prefix_rows_a = torch.cat(
+        [torch.zeros((int(prefix_a.shape[0]), 1), dtype=torch.long), prefix_a],
+        dim=1,
+    )
+    prefix_metadata_a = make_metadata(prefix_audio_frames=int(prefix_a.shape[0]))
+    prefix_metadata_a[CONTINUATION_PREFIX_STREAM_KEY] = True
+    generated_metadata_a = make_metadata(prefix_audio_frames=int(prefix_a.shape[0]))
+    scheduler.handle_stream_chunk("a", stream_item(prefix_rows_a, prefix_metadata_a, 0))
+    for index, row in enumerate(rows_a):
+        scheduler.handle_stream_chunk(
+            "a",
+            stream_item(row, generated_metadata_a, index + 1),
+        )
+    assert scheduler.session is not None
+    assert scheduler.session.stream_slots_in_use == {0}
+
+    prefix_rows_b = torch.cat(
+        [torch.zeros((int(prefix_b.shape[0]), 1), dtype=torch.long), prefix_b],
+        dim=1,
+    )
+    prefix_metadata_b = make_metadata(prefix_audio_frames=int(prefix_b.shape[0]))
+    prefix_metadata_b[CONTINUATION_PREFIX_STREAM_KEY] = True
+    generated_metadata_b = make_metadata(prefix_audio_frames=int(prefix_b.shape[0]))
+    scheduler.handle_stream_chunk("b", stream_item(prefix_rows_b, prefix_metadata_b, 0))
+    for index, row in enumerate(rows_b):
+        scheduler.handle_stream_chunk(
+            "b",
+            stream_item(row, generated_metadata_b, index + 1),
+        )
+    b_state = scheduler.stream_states["b"]
+    assert b_state.slot is None
+    assert len(b_state.prefix_pending) == int(prefix_b.shape[0])
+    assert len(b_state.pending) == int(rows_b.shape[0])
+
+    scheduler.handle_stream_done("b")
+    scheduler.handle_streaming_new_request(
+        "b", terminal_payload(rows_b, request_id="b")
+    )
+    messages_b = drain(scheduler)
+    assert all(message.type != "error" for message in messages_b)
+    assert scheduler.session.stream_slots_in_use == {0}
+    expected_b = reference_waveform(torch.cat([prefix_b, rows_b[:, 1:]], dim=0))[
+        :, int(prefix_b.shape[0]) * SAMPLES_PER_FRAME :
+    ]
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages_b, "b"), expected_b.numpy()
+    )
+
+    scheduler.handle_stream_done("a")
+    scheduler.handle_streaming_new_request(
+        "a", terminal_payload(rows_a, request_id="a")
+    )
+    messages = messages_b + drain(scheduler)
+    assert all(message.type != "error" for message in messages)
+    expected_a = reference_waveform(torch.cat([prefix_a, rows_a[:, 1:]], dim=0))[
+        :, int(prefix_a.shape[0]) * SAMPLES_PER_FRAME :
+    ]
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages, "a"), expected_a.numpy()
+    )
+
+
+def test_continuation_storage_clears_prefix_fields(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(monkeypatch, processor)
+    prefix_codes = torch.tensor([[51, 52, 53, 54]], dtype=torch.long)
+    rows = make_rows(3, seed=83)
+    payload = offline_continuation_payload(rows, prefix_codes, "cont-store")
+    empty_state = MossTTSLocalState(
+        text="x",
+        audio_codes=torch.empty((0, N_VQ), dtype=torch.long),
+        prefix_audio_codes=prefix_codes,
+        prefix_audio_frames=1,
+    )
+    empty_payload = StagePayload(
+        request_id="cont-empty",
+        request=OmniRequest(inputs="", params={}),
+        data=empty_state.to_dict(),
+    )
+
+    results = scheduler.vocode_batch([payload, empty_payload])
+
+    for result in results:
+        assert "prefix_audio_codes" not in result.data
+        assert "prefix_audio_frames" not in result.data
 
 
 def test_stream_concatenates_to_offline_decode(monkeypatch) -> None:
@@ -979,7 +1197,7 @@ def test_near_due_streams_coalesce_into_one_step(monkeypatch) -> None:
     rows_a = make_rows(9, seed=40)
     rows_b = make_rows(8, seed=41)
     metadata = make_metadata()
-    messages: list = []
+    messages: list[OutgoingMessage] = []
     chunk_id = 0
     # Warm both streams past their initial chunk so both sit at the steady
     # threshold (6) with empty buffers.
@@ -1143,7 +1361,7 @@ def test_slot_exhaustion_falls_back_to_batched_decode(monkeypatch) -> None:
     metadata = make_metadata()
     rows_a = make_rows(9, seed=30)
     rows_b = make_rows(8, seed=31)
-    messages: list = []
+    messages: list[OutgoingMessage] = []
     for index, row in enumerate(rows_a[:5]):
         scheduler.handle_stream_chunk("a", stream_item(row, metadata, index))
     # "b" cannot get a slot while "a" holds the only one: nothing may stream.
@@ -1872,3 +2090,62 @@ def test_low_vram_capture_attempted_once_no_reprobe(monkeypatch) -> None:
     np.testing.assert_array_equal(
         concat_stream_audio(messages, "s"), reference_waveform(rows[:, 1:]).numpy()
     )
+
+
+def offline_continuation_payload(
+    rows: torch.Tensor,
+    prefix_codes: torch.Tensor,
+    request_id: str,
+) -> StagePayload:
+    state = MossTTSLocalState(
+        text="x",
+        audio_codes=rows[:, 1:].clone(),
+        prefix_audio_codes=prefix_codes.clone(),
+        prefix_audio_frames=int(prefix_codes.shape[0]),
+        prompt_tokens=2,
+        completion_tokens=int(rows.shape[0]),
+        engine_time_s=0.25,
+    )
+    return StagePayload(
+        request_id=request_id,
+        request=OmniRequest(inputs="", params={}),
+        data=state.to_dict(),
+    )
+
+
+def test_non_streaming_continuation_joins_prefix_and_trims_samples(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(monkeypatch, processor)
+    prefix_codes = torch.tensor(
+        [[51, 52, 53, 54], [61, 62, 63, 64]],
+        dtype=torch.long,
+    )
+    rows = make_rows(3, seed=80)
+    payload = offline_continuation_payload(rows, prefix_codes, "cont")
+
+    (result,) = scheduler.vocode_batch([payload])
+
+    combined_codes = torch.cat([prefix_codes, rows[:, 1:]], dim=0)
+    expected = reference_waveform(combined_codes)[
+        :, int(prefix_codes.shape[0]) * SAMPLES_PER_FRAME :
+    ]
+    np.testing.assert_array_equal(decode_audio(result.data), expected.numpy())
+    waveform = decode_audio(result.data)
+    assert waveform.shape[-1] == int(rows.shape[0]) * SAMPLES_PER_FRAME
+
+
+def test_continuation_payload_fallback_decode_trims_prefix(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(monkeypatch, processor)
+    prefix_codes = torch.tensor([[71, 72, 73, 74]], dtype=torch.long)
+    rows = make_rows(4, seed=81)
+    payload = offline_continuation_payload(rows, prefix_codes, "cont-fallback")
+
+    waveform = scheduler.decode_payload_codes(payload)
+
+    assert waveform is not None
+    combined_codes = torch.cat([prefix_codes, rows[:, 1:]], dim=0)
+    expected = reference_waveform(combined_codes)[
+        :, int(prefix_codes.shape[0]) * SAMPLES_PER_FRAME :
+    ]
+    np.testing.assert_array_equal(waveform.numpy(), expected.numpy())

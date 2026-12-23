@@ -24,11 +24,16 @@ from sglang_omni.models.moss_tts.codec_session import (
     CoalescedStepPlan,
     CodecStreamSession,
 )
+from sglang_omni.models.moss_tts.continuation import (
+    CONTINUATION_PREFIX_STREAM_KEY,
+    trim_continuation_prefix_samples,
+)
 from sglang_omni.models.moss_tts.payload_types import (
     load_moss_tts_state,
     resolve_moss_audio_pad_code,
 )
 from sglang_omni.models.moss_tts.vocoder import MossTTSVocoder
+from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.pipeline_state import build_usage
 from sglang_omni.scheduling.streaming_vocoder import (
@@ -65,8 +70,8 @@ def streaming_codec_view(codec: MossAudioTokenizerVocoder) -> MossAudioTokenizer
 
 def stream_contract_integer(
     request_id: str,
-    field_name: Literal["n_vq", "audio_pad_code", "sample_rate"],
-    value: object,
+    field_name: Literal["n_vq", "audio_pad_code", "sample_rate", "prefix_audio_frames"],
+    value: int | str,
     previous: int | None,
 ) -> int:
     """Read a positive wire integer without changing the stream contract."""
@@ -88,6 +93,7 @@ def stream_contract_integer(
 class MossStreamState:
     delay_window: deque[torch.Tensor] = field(default_factory=deque)
     pending: list[torch.Tensor] = field(default_factory=list)
+    prefix_pending: list[torch.Tensor] = field(default_factory=list)
     ready_audio: list[torch.Tensor] = field(default_factory=list)
     slot: int | None = None
     segment_open: bool = False
@@ -96,6 +102,9 @@ class MossStreamState:
     n_vq: int | None = None
     audio_pad_code: int | None = None
     sample_rate: int = 24000
+    prefix_audio_frames: int = 0
+    prefix_frames_remaining: int = 0
+    prefix_frames_suppressed: int = 0
 
 
 class MossStreamingVocoderScheduler(
@@ -170,6 +179,17 @@ class MossStreamingVocoderScheduler(
             self.latch_threshold(
                 request_id, state, params if isinstance(params, dict) else None
             )
+            payload_data = source.data
+            if isinstance(payload_data, dict):
+                prefix_audio_frames = payload_data.get("prefix_audio_frames")
+                if prefix_audio_frames is not None and int(prefix_audio_frames) > 0:
+                    self.latch_prefix_audio_frames(
+                        request_id, state, prefix_audio_frames
+                    )
+                else:
+                    pass
+            else:
+                pass
             return
         else:
             pass
@@ -192,10 +212,33 @@ class MossStreamingVocoderScheduler(
             )
         else:
             pass
+        prefix_audio_frames = source.get("prefix_audio_frames")
+        if prefix_audio_frames is not None and int(prefix_audio_frames) > 0:
+            self.latch_prefix_audio_frames(request_id, state, prefix_audio_frames)
+        else:
+            pass
         if state.threshold == 0:
             self.latch_threshold(request_id, state, source)
         else:
             pass
+
+    def latch_prefix_audio_frames(
+        self,
+        request_id: str,
+        state: MossStreamState,
+        value: int | str,
+    ) -> None:
+        previous = state.prefix_audio_frames or None
+        resolved = stream_contract_integer(
+            request_id, "prefix_audio_frames", value, previous
+        )
+        if state.prefix_audio_frames == 0:
+            state.prefix_audio_frames = resolved
+            state.prefix_frames_remaining = max(
+                0, resolved - state.prefix_frames_suppressed
+            )
+        else:
+            state.prefix_audio_frames = resolved
 
     def latch_threshold(
         self,
@@ -258,6 +301,27 @@ class MossStreamingVocoderScheduler(
             state.delay_window.popleft()
             self.ingest_raw_frame(state, frame)
 
+    def ingest_stream_item(
+        self, request_id: str, item: StreamItem
+    ) -> MossStreamState | None:
+        metadata = item.metadata
+        prefix_chunk = (
+            isinstance(metadata, Mapping)
+            and metadata.get(CONTINUATION_PREFIX_STREAM_KEY) is True
+        )
+        state = super().ingest_stream_item(request_id, item)
+        if state is not None:
+            if prefix_chunk and state.prefix_audio_frames == 0 and state.pending:
+                state.prefix_frames_suppressed += len(state.pending)
+                state.prefix_pending.extend(state.pending)
+                state.pending = []
+            else:
+                pass
+            self.flush_prefix_pending(state)
+        else:
+            pass
+        return state
+
     def ingest_raw_frame(self, state: MossStreamState, frame: torch.Tensor) -> None:
         if not bool(torch.all((frame >= 0) & (frame < int(state.audio_pad_code)))):
             self.close_segment(state)
@@ -275,7 +339,11 @@ class MossStreamingVocoderScheduler(
             pass
         state.segment_open = True
         state.segment_started = True
-        state.pending.append(frame)
+        if state.prefix_frames_remaining > 0:
+            state.prefix_pending.append(frame)
+            state.prefix_frames_remaining -= 1
+        else:
+            state.pending.append(frame)
         if state.slot is None:
             state.slot = self.ensure_session().acquire()
         else:
@@ -287,23 +355,62 @@ class MossStreamingVocoderScheduler(
         else:
             pass
         state.segment_open = False
+        self.flush_prefix_pending(state)
         self.drain_pending(state)
+
+    def flush_prefix_pending(self, state: MossStreamState) -> None:
+        if not state.prefix_pending:
+            return
+        else:
+            pass
+        if state.slot is None:
+            state.slot = self.ensure_session().acquire()
+            if state.slot is None:
+                return
+            else:
+                pass
+        else:
+            pass
+        frames = state.prefix_pending
+        state.prefix_pending = []
+        codes = torch.stack(frames, dim=1)
+        total_frames = int(codes.shape[1])
+        offset = 0
+        while offset < total_frames:
+            step_frames = min(self.stream_chunk_frames, total_frames - offset)
+            step_codes = codes[:, offset : offset + step_frames].contiguous()
+            self.ensure_session().step({state.slot: step_codes})
+            offset += step_frames
 
     def drain_pending(self, state: MossStreamState) -> None:
         """Decode every buffered frame of the open segment for one request."""
+        self.flush_prefix_pending(state)
         if not state.pending:
+            return
+        else:
+            pass
+        if state.slot is None:
+            prefix_frames = state.prefix_pending
+            prefix_frame_count = len(prefix_frames)
+            frames = prefix_frames + state.pending
+            state.prefix_pending = []
+            state.pending = []
+            codes = torch.stack(frames, dim=0)
+            waveform = self.vocoder.decode_segments([codes])[0].reshape(-1)
+            if prefix_frame_count > 0:
+                waveform = trim_continuation_prefix_samples(
+                    waveform,
+                    prefix_frame_count,
+                    int(codes.shape[0]),
+                )
+            else:
+                pass
+            state.ready_audio.append(waveform)
             return
         else:
             pass
         codes = torch.stack(state.pending, dim=0)
         state.pending = []
-        if state.slot is None:
-            state.ready_audio.append(
-                self.vocoder.decode_segments([codes])[0].reshape(-1)
-            )
-            return
-        else:
-            pass
         audio = self.ensure_session().step({state.slot: codes.transpose(0, 1)})
         state.ready_audio.append(audio[state.slot].reshape(-1))
 
@@ -321,6 +428,7 @@ class MossStreamingVocoderScheduler(
     ) -> torch.Tensor | None:
         """Stream-done drain; steady chunks go through the coalesced steps."""
         del request_id, is_final
+        self.flush_prefix_pending(state)
         self.drain_pending(state)
         if state.slot is not None and self.session is not None:
             self.session.release(state.slot)
@@ -404,6 +512,7 @@ class MossStreamingVocoderScheduler(
 
     def release_stream_resources(self, request_id: str, state: MossStreamState) -> None:
         del request_id
+        state.prefix_pending = []
         if state.slot is not None and self.session is not None:
             self.session.release(state.slot)
             state.slot = None
@@ -462,6 +571,7 @@ class MossStreamingVocoderScheduler(
     ) -> dict[str, object]:
         del request_id
         final_state = load_moss_tts_state(payload)
+        final_state.prefix_audio_frames = 0
         final_state.delayed_audio_codes = None
         final_state.sample_rate = int(state.sample_rate or self.sample_rate)
         data = final_state.to_dict()
