@@ -44,7 +44,7 @@ const env = {
   // 端口被占时直接失败, 不要静默换端口让 pm2 和调用方看到假健康。
   SGLANG_OMNI_STRICT_PORT: "1",
 };
-for (const name of ["LD_PRELOAD", "MODEL_ROOT_DIR", "MOSS_TTS_AUDIO_TOKENIZER", "MOSS_TTS_LOCAL_AUDIO_TOKENIZER"]) {
+for (const name of ["LD_PRELOAD", "MODEL_ROOT_DIR", "MOSS_TTS_AUDIO_TOKENIZER", "MOSS_TTS_LOCAL_AUDIO_TOKENIZER", "SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD"]) {
   if (process.env[name]) {
     env[name] = process.env[name];
   }

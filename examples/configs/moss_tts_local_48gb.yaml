@@ -3,7 +3,8 @@
 # 非流式生产关闭 vocoder CUDA Graph，把显存留给解码。
 # 上游 colocated 默认 AR 预算为 0.67；这里显式下调 tts_engine 到 0.60 留出显存余量
 # （preprocessing 沿用 0.15、vocoder 沿用 0.18，三阶段合计 0.93）。
-# 并发上限暂保留 max_running_requests=8（纯上游 KV 池调度；自研准入已于 2026-12-21 移除）
+# 并发上限暂保留 max_running_requests=8（上游 KV 池调度；旧账本式自研准入已于 2026-12-21 移除；
+# 调度层极简 KV 98% 准入沿用 MOSS-TTS Local 工厂默认值 0.98，设 factory.kv_admission_token_usage_threshold: 1.0 可关闭）
 # （与 moss_tts_48gb.yaml 一致）：48GB 卡 KV 池约 28.8G，高并发与 CUDA Graph 显存未实测，
 # 放大前需云端复测；vocoder stream_slots 默认 16 的取舍见 FORK_CHANGES.md。
 # mps 依据：Item #51 在 RTX 3090 48GB 实测，单副本 mps: off 略优于 mps: auto，

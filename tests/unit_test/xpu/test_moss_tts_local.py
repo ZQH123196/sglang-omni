@@ -61,6 +61,7 @@ def test_moss_tts_local_xpu_defaults_use_platform_device_count(
         async_decode_min_batch_size=2,
         total_gpu_memory_fraction=None,
         codec_mem_reserve=0.0,
+        kv_admission_token_usage_threshold=None,
     )
 
     defaults = build_generation_batch_overrides(
@@ -102,6 +103,7 @@ def test_xpu_validates_frame_graph_overrides(
         async_decode_min_batch_size=2,
         total_gpu_memory_fraction=0.6,
         codec_mem_reserve=0.0,
+        kv_admission_token_usage_threshold=None,
     )
     overrides = build_generation_batch_overrides(
         **builder.generation_defaults(dtype="bfloat16"),

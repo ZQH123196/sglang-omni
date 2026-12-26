@@ -13,6 +13,7 @@
 #   PM2_LOCK_TIMEOUT_SECONDS=180 bash start_tts.sh                  # 等待 PM2 锁的超时秒数（默认 180）
 #   SGLANG_OMNI_MPS_STATE_ROOT=/tmp/sglang-omni-mps-root bash start_tts.sh  # MPS 状态根目录
 #   UV_SYNC_TIMEOUT_SECONDS=180 bash start_tts.sh                   # uv sync 超时秒数（默认 180）
+#   SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD=1.0 bash start_tts.sh  # KV 准入阈值覆盖/关闭（1.0/none/off 关闭；MOSS-TTS Local 默认 0.98）
 #
 # 注意：--model-path 始终由所选模型 key 或 MODEL_PATH_<KEY> 决定，会覆盖 YAML 里的 model_path；
 # 若使用自定义模型目录，请同时设置对应的 MODEL_PATH_<KEY>。

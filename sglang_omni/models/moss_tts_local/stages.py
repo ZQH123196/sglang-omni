@@ -55,6 +55,7 @@ _MOSS_TTS_LOCAL_INSTALL_HINT = (
     "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2."
 )
 _MAX_PIPELINE_INTRAOP_THREADS = 8
+DEFAULT_KV_ADMISSION_TOKEN_USAGE_THRESHOLD = 0.98
 
 # NOTE: preprocessing and vocoder stages each load their own codec instance:
 # model.streaming() flips codec state, so a decode on a shared instance would
@@ -351,6 +352,9 @@ def create_sglang_tts_engine_executor(
     total_gpu_memory_fraction: float | None = None,
     process_total_gpu_memory_fraction: float | None = None,
     codec_mem_reserve: float = 0.0,
+    kv_admission_token_usage_threshold: float | None = (
+        DEFAULT_KV_ADMISSION_TOKEN_USAGE_THRESHOLD
+    ),
 ) -> OmniScheduler[MossTTSLocalSGLangRequestData]:
     from sglang_omni.models.moss_tts_local.engine_builder import (
         MossTtsLocalEngineBuilder,
@@ -364,6 +368,7 @@ def create_sglang_tts_engine_executor(
         total_gpu_memory_fraction=total_gpu_memory_fraction,
         process_total_gpu_memory_fraction=process_total_gpu_memory_fraction,
         codec_mem_reserve=codec_mem_reserve,
+        kv_admission_token_usage_threshold=kv_admission_token_usage_threshold,
     ).build(
         model_path,
         device=device,

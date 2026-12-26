@@ -41,6 +41,9 @@ class StubScheduler:
 
     enable_plain_fallback = False
     mixed_prefill_decode = False
+    kv_admission_token_usage_threshold = None
+    is_kv_admission_paused = False
+    kv_admission_blocks_prefill = OmniScheduler.kv_admission_blocks_prefill
     get_coalesced_batch_prefill = OmniScheduler.get_coalesced_batch_prefill
     align_mixed_prefill_plan = OmniScheduler.align_mixed_prefill_plan
 

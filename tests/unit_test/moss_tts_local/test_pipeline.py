@@ -826,6 +826,7 @@ def test_moss_local_engine_uses_text_backbone_context(
         async_decode_min_batch_size=2,
         total_gpu_memory_fraction=None,
         codec_mem_reserve=0.0,
+        kv_admission_token_usage_threshold=None,
     )
     builder.context_length = builder.resolve_context_length("model")
 
@@ -849,6 +850,7 @@ def test_moss_tts_local_generation_defaults(
         async_decode_min_batch_size=1,
         total_gpu_memory_fraction=0.5,
         codec_mem_reserve=0.0,
+        kv_admission_token_usage_threshold=None,
     )
 
     overrides = build_generation_batch_overrides(
@@ -890,6 +892,7 @@ def test_moss_local_context_probe_uses_runtime_model_config_inputs(
         async_decode_min_batch_size=2,
         total_gpu_memory_fraction=None,
         codec_mem_reserve=0.0,
+        kv_admission_token_usage_threshold=None,
     )
     context_length = builder.resolve_context_length(
         "model",
@@ -1025,6 +1028,7 @@ def test_colocated_moss_ar_abort_callback_requires_model(monkeypatch):
         async_decode_min_batch_size=2,
         total_gpu_memory_fraction=None,
         codec_mem_reserve=0.05,
+        kv_admission_token_usage_threshold=None,
     )
 
     with pytest.raises(AssertionError):
@@ -1387,6 +1391,16 @@ def test_moss_local_production_configs_expected_row_caps() -> None:
         (configs_dir / "moss_tts_local_48gb.yaml").read_text(encoding="utf-8")
     )
     assert config_48gb["stages"]["tts_engine"]["engine"]["max_running_requests"] == 8
+
+    config_dp2 = yaml.safe_load(
+        (configs_dir / "moss_tts_local_96gb_dp2.yaml").read_text(encoding="utf-8")
+    )
+    assert (
+        config_dp2["stages"]["tts_engine"]["factory"][
+            "kv_admission_token_usage_threshold"
+        ]
+        == 0.98
+    )
 
 
 def test_prepared_request_survives_stage_transport() -> None:

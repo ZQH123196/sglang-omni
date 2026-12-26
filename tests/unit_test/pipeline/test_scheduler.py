@@ -5533,6 +5533,29 @@ def test_a_draft_scheduler_asked_to_overlap_off_cuda_and_xpu_is_refused(
         construct_omni_scheduler_with_a_draft_on(monkeypatch, platform)
 
 
+def test_kv_admission_reads_live_kv_pool_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(
+        omni_scheduler_module.KV_ADMISSION_TOKEN_USAGE_THRESHOLD_ENV, raising=False
+    )
+    scheduler = construct_omni_scheduler(
+        monkeypatch, kv_admission_token_usage_threshold=0.98
+    )
+    scheduler.waiting_queue = [SimpleNamespace(rid="waiting")]
+    running_batch = ScheduleBatch(
+        reqs=[SimpleNamespace(rid="running", finished=lambda: False)],
+        batch_is_full=False,
+    )
+
+    assert scheduler.kv_admission_blocks_prefill(running_batch) is False
+
+    allocated = scheduler.token_to_kv_pool_allocator.alloc(127)
+    assert allocated is not None
+    assert scheduler.kv_admission_blocks_prefill(running_batch) is True
+
+    scheduler.token_to_kv_pool_allocator.free(allocated)
+    assert scheduler.kv_admission_blocks_prefill(running_batch) is False
+
+
 def test_omni_scheduler_initializes_upstream_queue_limit(monkeypatch) -> None:
     """Upstream requeue helpers read max_queued_requests on OmniScheduler."""
     with get_parallel().override(pp_max_micro_batch_size=8):

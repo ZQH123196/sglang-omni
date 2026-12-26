@@ -113,7 +113,7 @@ AST 级静态校验（本机通常无 venv，跑不了 import）：
 - 语法：`ast.parse` 逐个解析改动的 py 文件。
 - 交叉引用：插入方法里 `self.X` 是否在类体 / `__init__` 中有定义。
 - 钩子挂载点：`get_new_batch_prefill()` 这类被上游可能重写的方法仍存在。
-- 行为链路：关键 `data[...]` / 请求字段的写入端与读取端仍在（自研 KV 准入已于 2026-12-21 移除，调度器与上游一致）。
+- 行为链路：关键 `data[...]` / 请求字段的写入端与读取端仍在（调度器含 2026-12-26 重新引入的极简 KV 98% 准入 hook，读取 `pool_stats_observer`，见 `FORK_CHANGES.md`；旧复杂账本已于 2026-12-21 移除）。
 - 依赖符号：调用到的 helper 是否仍有定义（历史坑：`2001d8645 重放遗留的 helper 名断裂`）。
 
 无 venv 就不要声称「已验证运行」，如实说明只做了静态校验，并提示上机跑一次 `bash start_tts.sh`。
@@ -121,7 +121,7 @@ AST 级静态校验（本机通常无 venv，跑不了 import）：
 **台账核对（必须执行）：**
 
 1. 运行 `git diff --name-status main..my-deploy`，逐行与根目录 `FORK_CHANGES.md` Section 2「相对上游全量改动台账」比对，必须 100% 一致；新增或删除文件时同步更新台账。
-2. 按 `FORK_CHANGES.md` Section 3 ②「上游同步核对清单」逐项检查（含上游新增提交对 `pyproject.toml` override、`moss_tts_local`、MPS/DP、调度器、CUDA graph、vocoder 的影响；自研准入已移除，调度器应与上游一致）。
+2. 按 `FORK_CHANGES.md` Section 3 ②「上游同步核对清单」逐项检查（含上游新增提交对 `pyproject.toml` override、`moss_tts_local`、MPS/DP、调度器、CUDA graph、vocoder 的影响；调度器保留本地极简 KV 98% 准入 hook，见 `FORK_CHANGES.md` Section 1/3 ①-1）。
 3. 更新 `FORK_CHANGES.md` 顶部元信息头的上游基线 SHA 与核对日期，并复核 Section 1 矩阵的文件行号。
 4. 新增或切换生产模型时，先执行 `FORK_CHANGES.md` Section 3 ①「新增/切换生产模型清单」。
 

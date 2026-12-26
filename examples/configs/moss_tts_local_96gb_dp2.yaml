@@ -30,8 +30,8 @@
 #   - 实测峰值 70,185 MiB（71.7%），距 94% 红线（约 90.2 GiB）余量充足。
 # 并发与 CUDA Graph：max_running_requests=256 与 cuda_graph_max_bs=256 同值
 # （源码启动校验要求 cuda_graph_max_bs >= max_running_requests）。当前 256/256 为
-# Pro 6000 实测最优档（旧含准入与无准入均 256/256 最优）；自研 KV 准入已于 2026-12-21 依 Item #69 移除，转为纯上游
-# retract 恢复；后续调高并发/图档前需云端生产向重测并更新台账（512/512 已证不可用）。
+# Pro 6000 实测最优档（旧含准入与无准入均 256/256 最优）；旧账本式自研 KV 准入已于 2026-12-21 依 Item #69 移除，
+# 2026-12-26 起改用调度层极简 KV 98% 准入（见 tts_engine.factory.kv_admission_token_usage_threshold）；后续调高并发/图档前需云端生产向重测并更新台账（512/512 已证不可用）。
 # 注：Item #64/#68 为旧含准入历史基线；无准入实测为 Item #73（见上），256/256 为稳定安全甜点。
 config_cls: MossTTSLocalPipelineConfig
 model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
@@ -46,6 +46,10 @@ stages:
   tts_engine:
     gpu: 0
     gpu_memory_fraction: 0.44
+    factory:
+      # 实时 KV token usage >= 0.98 且仍有 running 请求时暂停放行新 prefill（留在等待队列）；
+      # 回落后自动恢复，running=0 时强制放行防死锁；不拒绝请求。设 1.0 可关闭。
+      kv_admission_token_usage_threshold: 0.98
     engine:
       mem_fraction_static: 0.32
       max_total_tokens: 131072

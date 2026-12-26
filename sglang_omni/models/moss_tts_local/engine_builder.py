@@ -70,12 +70,14 @@ class MossTtsLocalEngineBuilder(TtsEngineBuilder[MossTTSLocalSGLangRequestData])
         prefill_coalesce_wait_ms: float = 60.0,
         total_gpu_memory_fraction: float | None,
         codec_mem_reserve: float,
+        kv_admission_token_usage_threshold: float | None,
         process_total_gpu_memory_fraction: float | None = None,
     ) -> None:
         self.enable_async_decode = enable_async_decode
         self.async_decode_min_batch_size = async_decode_min_batch_size
         self.prefill_coalesce_requests = prefill_coalesce_requests
         self.prefill_coalesce_wait_ms = prefill_coalesce_wait_ms
+        self.kv_admission_token_usage_threshold = kv_admission_token_usage_threshold
         self.total_gpu_memory_fraction = total_gpu_memory_fraction
         self.process_total_gpu_memory_fraction = process_total_gpu_memory_fraction
         self.codec_mem_reserve = codec_mem_reserve
@@ -251,6 +253,9 @@ class MossTtsLocalEngineBuilder(TtsEngineBuilder[MossTTSLocalSGLangRequestData])
             "async_decode_min_batch_size": self.async_decode_min_batch_size,
             "prefill_coalesce_requests": self.prefill_coalesce_requests,
             "prefill_coalesce_wait_ms": self.prefill_coalesce_wait_ms,
+            "kv_admission_token_usage_threshold": (
+                self.kv_admission_token_usage_threshold
+            ),
         }
 
     def post_scheduler_setup(

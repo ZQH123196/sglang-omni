@@ -277,6 +277,16 @@ class FactoryArgs(BaseModel):
     prefill_coalesce_when_idle: bool | None = None
     prefill_coalesce_requires_pending_builds: bool | None = None
     prefill_coalesce_after_builds_during_decode: bool | None = None
+    kv_admission_token_usage_threshold: float | None = Field(
+        default=None,
+        gt=0,
+        le=1,
+        description=(
+            "KV token usage fraction in (0, 1] at which the scheduler pauses "
+            "admitting new prefill requests; 1.0 disables the gate. Unset keeps "
+            "the stage factory default (0.98 for MOSS-TTS Local)."
+        ),
+    )
     request_build_max_workers: int | None = Field(default=None, ge=1)
     request_build_max_pending: int | None = Field(default=None, ge=1)
     early_request_builds: bool | None = None

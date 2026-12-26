@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
+import os
 import queue as _queue_mod
 import threading
 import time
@@ -187,6 +189,58 @@ from sglang_omni.utils.process import terminate_gpu_worker
 from sglang_omni.vendor.sglang.environ import keep_flag_values
 
 logger = logging.getLogger(__name__)
+
+KV_ADMISSION_TOKEN_USAGE_THRESHOLD_ENV = (
+    "SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD"
+)
+KV_ADMISSION_DISABLED_THRESHOLD_VALUES = frozenset(
+    {"none", "off", "disabled", "false"}
+)
+KV_ADMISSION_OBSERVER_WARNING_INTERVAL_S = 60.0
+
+
+def resolve_kv_admission_token_usage_threshold(
+    configured_token_usage_threshold: float | None,
+) -> float | None:
+    """Resolve the KV admission token usage threshold from env override or config.
+
+    None or 1.0 disables the admission gate; enabled values are fractions in (0, 1).
+    """
+    raw_env_override = os.environ.get(
+        KV_ADMISSION_TOKEN_USAGE_THRESHOLD_ENV, ""
+    ).strip()
+    if raw_env_override:
+        if raw_env_override.lower() in KV_ADMISSION_DISABLED_THRESHOLD_VALUES:
+            token_usage_threshold = None
+        else:
+            try:
+                token_usage_threshold = float(raw_env_override)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{KV_ADMISSION_TOKEN_USAGE_THRESHOLD_ENV} must be a fraction in "
+                    f"(0, 1] or one of "
+                    f"{sorted(KV_ADMISSION_DISABLED_THRESHOLD_VALUES)}; got "
+                    f"{raw_env_override!r}"
+                ) from exc
+            else:
+                pass
+    else:
+        token_usage_threshold = configured_token_usage_threshold
+    if token_usage_threshold is None:
+        return None
+    else:
+        pass
+    if not 0.0 < token_usage_threshold <= 1.0:
+        raise ValueError(
+            "kv_admission_token_usage_threshold must be a fraction in (0, 1]; got "
+            f"{token_usage_threshold}; use 1.0 or none to disable the KV admission gate"
+        )
+    else:
+        pass
+    if token_usage_threshold == 1.0:
+        return None
+    else:
+        return token_usage_threshold
 
 
 class RequiredAdminActionResult(TypedDict):
@@ -447,6 +501,7 @@ class OmniSchedulerArguments(TypedDict, Generic[RequestDataT], total=False):
     prefill_coalesce_when_idle: bool
     prefill_coalesce_requires_pending_builds: bool
     prefill_coalesce_after_builds_during_decode: bool
+    kv_admission_token_usage_threshold: float | None
     request_build_max_workers: int
     request_build_max_pending: int | None
     early_request_builds: bool
@@ -510,6 +565,9 @@ class OmniScheduler(Generic[RequestDataT]):
     mixed_prefill_decode_logged: bool = False
     request_build_admission_wait_s: float = _REQUEST_BUILD_ADMISSION_WAIT_S
     enable_plain_fallback: bool = False
+    kv_admission_token_usage_threshold: float | None = None
+    is_kv_admission_paused: bool = False
+    last_kv_admission_observer_warning_time_s: float = float("-inf")
     speculative_steps_since_plain: int = 0
     decode_batch_states: dict[Literal["plain", "spec"], DecodeBatchState] | None = None
     chunked_req = _Upstream.chunked_req
@@ -552,6 +610,7 @@ class OmniScheduler(Generic[RequestDataT]):
         prefill_coalesce_when_idle: bool = False,
         prefill_coalesce_requires_pending_builds: bool = False,
         prefill_coalesce_after_builds_during_decode: bool = False,
+        kv_admission_token_usage_threshold: float | None = None,
         request_build_max_workers: int = 1,
         request_build_max_pending: int | None = None,
         early_request_builds: bool = False,
@@ -725,6 +784,20 @@ class OmniScheduler(Generic[RequestDataT]):
         self.prefill_coalesce_after_builds_during_decode = bool(
             prefill_coalesce_after_builds_during_decode
         )
+        self.kv_admission_token_usage_threshold = (
+            resolve_kv_admission_token_usage_threshold(
+                kv_admission_token_usage_threshold
+            )
+        )
+        self.is_kv_admission_paused = False
+        self.last_kv_admission_observer_warning_time_s = float("-inf")
+        if self.kv_admission_token_usage_threshold is None:
+            logger.debug("KV admission gate disabled")
+        else:
+            logger.info(
+                "KV admission gate enabled: pauses new prefill admission at "
+                f"kv_token_usage>={self.kv_admission_token_usage_threshold:.3f}"
+            )
 
         # Token / memory info (upstream reads from tp_worker.get_worker_info)
         mr = tp_worker.model_runner
@@ -3354,6 +3427,8 @@ class OmniScheduler(Generic[RequestDataT]):
             return True
         elif not self.waiting_queue:
             return False
+        elif self.kv_admission_blocks_prefill(running_batch):
+            return False
         else:
             pass
         running_request_count = len(running_batch.reqs)
@@ -3470,6 +3545,89 @@ class OmniScheduler(Generic[RequestDataT]):
                     self.waiting_queue = waiting_queue
                     move(list(path_queue), waiting_queue)
 
+    def kv_admission_blocks_prefill(self, running_batch: ScheduleBatch | None) -> bool:
+        """Whether live KV pressure should hold new prefill requests in the waiting queue."""
+        token_usage_threshold = self.kv_admission_token_usage_threshold
+        if token_usage_threshold is None:
+            self.is_kv_admission_paused = False
+            return False
+        elif self.chunked_req is not None or not self.waiting_queue:
+            if self.is_kv_admission_paused:
+                self.is_kv_admission_paused = False
+                # Blocking here would stall the in-flight chunk; upstream couples chunk resume and waiter admission in one pass.
+                resume_reason = (
+                    "chunked prefill in flight"
+                    if self.chunked_req is not None
+                    else "waiting queue empty"
+                )
+                logger.info(f"KV admission resumed: {resume_reason}")
+            else:
+                pass
+            return False
+        else:
+            pass
+        running_request_count = 0
+        if running_batch is not None:
+            running_request_count += sum(
+                1 for request in running_batch.reqs if not request.finished()
+            )
+        else:
+            pass
+        running_request_count += sum(
+            1
+            for batch in self.pending_batches()
+            for request in batch.reqs
+            if not request.finished()
+        )
+        if running_request_count == 0:
+            if self.is_kv_admission_paused:
+                self.is_kv_admission_paused = False
+                logger.info("KV admission resumed: no running requests hold KV")
+            else:
+                pass
+            return False
+        else:
+            pass
+        try:
+            pool_stats = self.pool_stats_observer.get_pool_stats()
+            token_usage = float(pool_stats.get_max_pool_usage())
+        except Exception as exc:
+            observer_error = f"{type(exc).__name__}: {exc}"
+        else:
+            observer_error = (
+                None if math.isfinite(token_usage) else "non-finite max pool usage"
+            )
+        if observer_error is not None:
+            now_s = time.perf_counter()
+            if self.is_kv_admission_paused or (
+                now_s - self.last_kv_admission_observer_warning_time_s
+                >= KV_ADMISSION_OBSERVER_WARNING_INTERVAL_S
+            ):
+                self.last_kv_admission_observer_warning_time_s = now_s
+                logger.warning(
+                    "KV admission gate skipped: KV pool usage unavailable "
+                    f"({observer_error})"
+                )
+            else:
+                pass
+            self.is_kv_admission_paused = False
+            return False
+        else:
+            pass
+        should_pause = token_usage >= token_usage_threshold
+        if should_pause != self.is_kv_admission_paused:
+            self.is_kv_admission_paused = should_pause
+            admission_state = "paused" if should_pause else "resumed"
+            logger.info(
+                f"KV admission {admission_state}: kv_token_usage={token_usage:.3f} "
+                f"threshold={token_usage_threshold:.3f} "
+                f"running_requests={running_request_count} "
+                f"waiting_requests={len(self.waiting_queue)}"
+            )
+        else:
+            pass
+        return should_pause
+
     def get_coalesced_batch_prefill(
         self, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
@@ -3478,6 +3636,10 @@ class OmniScheduler(Generic[RequestDataT]):
         #
         # Upstream passes running_batch in and expects a NextBatchPlan back,
         # so the coalesce hold-off returns an empty plan rather than None.
+        if self.kv_admission_blocks_prefill(running_batch):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+        else:
+            pass
         waiting = self.prefill_coalesce_waiting_requests(running_batch)
         if waiting is None:
             return self.align_mixed_prefill_plan(

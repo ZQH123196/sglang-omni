@@ -17,7 +17,8 @@
 #   - pipeline ×3：  0.30 × 96 = 28.8 GiB/副本（单进程预算校验上限）
 #   - max_total_tokens = 98304 → KV 池 98304 × 144 KiB = 13.5 GiB/副本
 #   - mem_fraction_static = 0.27 → 25.92 GiB；leader 权重 8.44 + KV 13.5 = 21.94 GiB，留 ~4.0 GiB
-# 并发上限 1024 不做人为限制，由纯上游 KV 池调度（每副本 98304 token；自研准入已于 2026-12-21 移除）。
+# 并发上限 1024 不做人为限制，由上游 KV 池调度（每副本 98304 token；旧账本式自研准入已于 2026-12-21 移除；
+# 调度层极简 KV 98% 准入沿用 MOSS-TTS Local 工厂默认值 0.98，设 factory.kv_admission_token_usage_threshold: 1.0 可关闭）。
 # cuda_graph_max_bs 必须 >= max_running_requests（源码启动期校验），显式写同值 1024；
 # 3 副本各自捕获 SGLang decode graph 与 local frame-decode graph（默认 68 个 bucket），
 # 3 x 0.30 配额下的图捕获显存/启动耗时需在 Pro 6000 云端复测。

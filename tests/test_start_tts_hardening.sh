@@ -357,6 +357,38 @@ test_uv_sync_failure_fails_fast() {
     assert_pm2_not_called
 }
 
+test_ecosystem_preserves_kv_admission_env() {
+    new_case ecosystem_kv_admission_env
+    cp "$REPO_DIR/ecosystem.config.cjs" "$CASE/repo/ecosystem.config.cjs"
+    if ! command -v node > /dev/null 2>&1; then
+        printf 'SKIP: node 不可用，跳过 ecosystem.config.cjs env 白名单测试\n'
+        return 0
+    fi
+
+    local node_bin="$(command -v node)"
+    local unset_env set_env
+    unset_env="$(env -i PATH="$PATH" HOME="$CASE/home" TTS_REPO_DIR="$CASE/repo" TTS_MODEL_PATH=model "$node_bin" -e 'const c=require(process.argv[1]); process.stdout.write(JSON.stringify(c.apps[0].env));' "$CASE/repo/ecosystem.config.cjs" 2>&1)" \
+        || fail "ecosystem.config.cjs 未设置 env 时加载失败: $unset_env"
+    case "$unset_env" in
+        *SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD*)
+            fail "未设置 KV 准入 env 时不应注入: $unset_env"
+            ;;
+        *'"SGLANG_OMNI_STRICT_PORT":"1"'*) ;;
+        *)
+            fail "ecosystem.config.cjs env 缺少 SGLANG_OMNI_STRICT_PORT: $unset_env"
+            ;;
+    esac
+
+    set_env="$(env -i PATH="$PATH" HOME="$CASE/home" TTS_REPO_DIR="$CASE/repo" TTS_MODEL_PATH=model SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD=1.0 "$node_bin" -e 'const c=require(process.argv[1]); process.stdout.write(JSON.stringify(c.apps[0].env));' "$CASE/repo/ecosystem.config.cjs" 2>&1)" \
+        || fail "ecosystem.config.cjs 设置 env 时加载失败: $set_env"
+    case "$set_env" in
+        *'"SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD":"1.0"'*) ;;
+        *)
+            fail "ecosystem.config.cjs 未透传 KV 准入 env: $set_env"
+            ;;
+    esac
+}
+
 run_case() {
     local case_name="$1"
     if ( "$case_name" ); then
@@ -377,6 +409,7 @@ run_case test_pm2_lock_timeout_fails_fast
 run_case test_pm2_lock_released_before_logs_streaming
 run_case test_uv_sync_timeout_fails_fast
 run_case test_uv_sync_failure_fails_fast
+run_case test_ecosystem_preserves_kv_admission_env
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
