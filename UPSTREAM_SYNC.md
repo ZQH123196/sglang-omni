@@ -154,6 +154,7 @@ chore(deploy): 部署层重放到 upstream/main(YYYY-MM-DD)
 - `git fetch upstream` 会打印 `files` backend / 无法存引用 的警告，属正常，只影响个别远端分支引用，不影响 `upstream/main`。
 - `git push` 走 HTTPS 会被拒：token 没有 `workflow` 权限，而上游含 `.github/workflows/`。`origin` 的 push URL 已设为 SSH（`git@github.com:ZQH123196/sglang-omni.git`），fetch 仍走 HTTPS。换机器时先确认这条。
 - `start_tts.sh` 不做 `git pull`：部署机若在启动时拉取，压缩重写的历史会让 pull 撞分叉。同步一律人工执行。
+- `start_tts.sh` 的部署层能力包含 `PREP_ONLY=1` 无卡前置准备、`SKIP_CODE_SYNC=1` / `SKIP_MODEL_SYNC_IF_MATCH=1` 有卡快启、uv 缓存关键包快检（按当前 Python marker 校验 archive-v0 解包 dist-info、真实 `.whl` 或有效缓存链接，排除 `.msgpack`/`.http` 元数据）与陈旧 MPS 清理；同步上游后按 `FORK_CHANGES.md` 台账复核 `start_tts.sh` 与 `tests/test_start_tts_*.sh`，说明只留根目录台账，不写入 `docs/`。
 - `CLAUDE.md` 是 `AGENTS.md` 的软链，改其一即可。
 - backup tag 命名沿用 `backup/my-deploy-YYYYMMDD`，仓库里已有 `20261007` / `20261017` / `20261022`。
 - `docs/` 属上游，同步时被覆盖是正常的，不要在里面写部署说明。

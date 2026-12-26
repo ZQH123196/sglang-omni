@@ -45,12 +45,47 @@ assert_file_stat() {
     [ "$actual" = "$expected" ] || fail "文件状态变化: $file_path\n期望: $expected\n实际: $actual"
 }
 
+populate_uv_cache() {
+    local cache_root="${1:-$CASE/uv-cache}"
+    mkdir -p "$cache_root/archive-v0/stub"
+    local pkg version found
+    for pkg in decord av soundfile soxr librosa torchaudio torchcodec safetensors; do
+        found=0
+        while IFS= read -r version; do
+            [ -n "$version" ] || continue
+            found=1
+            mkdir -p "$cache_root/archive-v0/stub/${pkg}-${version}.dist-info"
+        done < <(awk -v pkg="$pkg" '
+            $0 == "name = \"" pkg "\"" { matched = 1; next }
+            matched && /^\[\[package\]\]/ { matched = 0; next }
+            matched && /^version = "/ {
+                line = $0
+                sub(/^version = "/, "", line)
+                sub(/"$/, "", line)
+                print line
+                matched = 0
+            }
+        ' "$CASE/repo/uv.lock")
+        [ "$found" -eq 1 ] || fail "测试构造错误: uv.lock 缺少 $pkg 版本"
+    done
+}
+
 new_case() {
     CASE="$TEST_ROOT/$1"
     mkdir -p "$CASE/bin" "$CASE/repo/.venv/bin" "$CASE/repo/examples/configs" "$CASE/remote" "$CASE/work" "$CASE/home" "$CASE/tmp"
     cp "$REPO_DIR/start_tts.sh" "$CASE/repo/start_tts.sh"
+    cp "$REPO_DIR/uv.lock" "$CASE/repo/uv.lock"
     cp "$REPO_DIR"/examples/configs/moss_tts_local*.yaml "$CASE/repo/examples/configs/"
     : > "$CASE/repo/.venv/bin/activate"
+    cat > "$CASE/repo/.venv/bin/python" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-c" ]; then
+    printf '3.12.3\n'
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "$CASE/repo/.venv/bin/python"
     cat > "$CASE/bin/uv" <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -62,7 +97,15 @@ exit 0
 EOF
     cat > "$CASE/bin/git" <<'EOF'
 #!/usr/bin/env bash
-printf 'test\n'
+if [ -n "${GIT_CALL_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$GIT_CALL_LOG"
+fi
+case "${1:-}" in
+    rev-parse) printf 'test\n' ;;
+    rev-list) printf '0\n' ;;
+    status) ;;
+    *) printf 'test\n' ;;
+esac
 exit 0
 EOF
     cat > "$CASE/bin/nvidia-smi" <<'EOF'
@@ -70,6 +113,7 @@ EOF
 exit 1
 EOF
     chmod +x "$CASE/bin/uv" "$CASE/bin/pm2" "$CASE/bin/git" "$CASE/bin/nvidia-smi"
+    populate_uv_cache "$CASE/uv-cache"
     EXTRA_ENV=()
 }
 
@@ -87,11 +131,16 @@ run_sync_case() {
     if [ "${TEST_USE_DEFAULT_MODELS:-0}" = "1" ]; then
         tts_env=()
     fi
+    local -a skip_code_env=("SKIP_CODE_SYNC=1")
+    if [ "${TEST_SKIP_CODE_SYNC:-1}" = "0" ]; then
+        skip_code_env=()
+    fi
     OUTPUT="$(env -i \
         PATH="$path_value" \
         HOME="$CASE/home" \
         TMPDIR="$CASE/tmp" \
-        SKIP_CODE_SYNC=1 \
+        UV_CACHE_DIR="${TEST_UV_CACHE_DIR:-$CASE/uv-cache}" \
+        ${skip_code_env[@]+"${skip_code_env[@]}"} \
         MyWorkDir="$CASE/work" \
         REMOTE_MODEL_ROOT="$CASE/remote" \
         LOCAL_MODEL_ROOT="$CASE/work/models" \
@@ -336,6 +385,271 @@ test_missing_rsync_fails_fast() {
     assert_pm2_not_started
 }
 
+test_prep_only_skips_pm2_and_gpu() {
+    new_case prep_only
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    local mps_root="$CASE/tmp/sglang-omni-mps-root"
+    mkdir -p "$mps_root/GPU-stale"
+    EXTRA_ENV=("PREP_ONLY=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测"
+    assert_output_contains "uv 离线缓存快检通过"
+    assert_output_contains "MPS 陈旧状态目录清理完成: 删除 1 个"
+    assert_output_contains "PREP_ONLY=1 无卡前置准备完成"
+    assert_output_not_contains "启动 pm2 进程"
+    [ ! -e "$CASE/pm2.log" ] || fail "PREP_ONLY 不应调用 pm2:\n$(cat "$CASE/pm2.log")"
+    assert_pm2_not_started
+    [ ! -e "$mps_root/GPU-stale" ] || fail "PREP_ONLY 应清理陈旧 MPS 状态目录"
+    for dir in ming-tts zonos-tts; do
+        assert_files_equal "$CASE/remote/$dir/weights.bin" "$CASE/work/models/$dir/weights.bin"
+        assert_files_equal "$CASE/remote/$dir/config.json" "$CASE/work/models/$dir/config.json"
+    done
+    [ -f "$CASE/work/models/.start_tts_model_sync/ming-tts.local.list" ] || fail "PREP_ONLY 应写入本地模型同步清单"
+}
+
+test_skip_code_sync_skips_git_alignment() {
+    new_case skip_code_sync
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    EXTRA_ENV=("GIT_CALL_LOG=$CASE/git.log")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "跳过代码同步 (SKIP_CODE_SYNC=1)"
+    if grep -Eq '^(fetch|switch|reset|rev-list)' "$CASE/git.log" 2>/dev/null; then
+        fail "SKIP_CODE_SYNC=1 不应执行代码对齐命令:\n$(cat "$CASE/git.log")"
+    fi
+    assert_pm2_starts 2
+}
+
+test_default_code_sync_still_aligns() {
+    new_case default_code_sync
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    TEST_SKIP_CODE_SYNC=0
+    EXTRA_ENV=("GIT_CALL_LOG=$CASE/git.log")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "同步代码: 对齐到 my-deploy"
+    assert_output_contains "代码同步完成"
+    if [ ! -f "$CASE/git.log" ]; then
+        fail "默认模式应调用 git 同步"
+    fi
+    grep -q '^fetch origin my-deploy$' "$CASE/git.log" || fail "默认模式应 fetch my-deploy:\n$(cat "$CASE/git.log")"
+    grep -q '^reset --hard FETCH_HEAD$' "$CASE/git.log" || fail "默认模式应硬对齐 FETCH_HEAD:\n$(cat "$CASE/git.log")"
+    assert_pm2_starts 2
+}
+
+test_model_sync_skip_when_manifest_matches() {
+    new_case fastboot_match
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    EXTRA_ENV=("PREP_ONLY=1")
+    run_sync_case
+    assert_status 0
+    assert_pm2_not_started
+
+    mkdir -p "$CASE/forbidbin"
+    cat > "$CASE/forbidbin/rsync" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${RSYNC_CALL_LOG:?}"
+exit 99
+EOF
+    chmod +x "$CASE/forbidbin/rsync"
+    local before_stat
+    before_stat="$(stat -c '%i|%y|%z' "$CASE/work/models/zonos-tts/weights.bin")"
+    : > "$CASE/pm2.log"
+    EXTRA_ENV=(
+        "SKIP_MODEL_SYNC_IF_MATCH=1"
+        "RSYNC_CALL_LOG=$CASE/rsync.log"
+    )
+    run_sync_case "$CASE/forbidbin:$CASE/bin:$PATH"
+    assert_status 0
+    assert_output_contains "模型同步跳过 (SKIP_MODEL_SYNC_IF_MATCH=1, 本地文件清单与上次同步一致): ming-tts zonos-tts"
+    assert_output_contains "模型同步完成: 全部 2 个目录本地文件清单匹配，跳过 rsync"
+    if [ -s "$CASE/rsync.log" ]; then
+        fail "清单匹配时不应调用 rsync:\n$(cat "$CASE/rsync.log")"
+    fi
+    assert_file_stat "$CASE/work/models/zonos-tts/weights.bin" "$before_stat"
+    assert_pm2_starts 2
+}
+
+test_model_sync_mismatch_syncs_only_changed_dir() {
+    new_case fastboot_local_mismatch
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    EXTRA_ENV=("PREP_ONLY=1")
+    run_sync_case
+    assert_status 0
+
+    printf 'corrupted-local\n' > "$CASE/work/models/ming-tts/config.json"
+    local zonos_stat
+    zonos_stat="$(stat -c '%i|%y|%z' "$CASE/work/models/zonos-tts/weights.bin")"
+    : > "$CASE/pm2.log"
+    EXTRA_ENV=("SKIP_MODEL_SYNC_IF_MATCH=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "模型同步跳过 (SKIP_MODEL_SYNC_IF_MATCH=1, 本地文件清单与上次同步一致): zonos-tts"
+    assert_output_contains "模型本地清单未匹配或缺失，仍需 rsync 同步: ming-tts"
+    assert_output_contains "rsync 同步完成: ming-tts"
+    assert_output_not_contains "开始 rsync 增量同步: zonos-tts"
+    assert_files_equal "$CASE/remote/ming-tts/config.json" "$CASE/work/models/ming-tts/config.json"
+    assert_file_stat "$CASE/work/models/zonos-tts/weights.bin" "$zonos_stat"
+    assert_pm2_starts 2
+}
+
+test_model_sync_mismatch_detects_remote_change() {
+    new_case fastboot_remote_mismatch
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    EXTRA_ENV=("PREP_ONLY=1")
+    run_sync_case
+    assert_status 0
+
+    printf '{"model":"updated"}\n' > "$CASE/remote/zonos-tts/config.json"
+    touch -d "@$(( $(stat -c %Y "$CASE/remote/zonos-tts/config.json") + 10 ))" "$CASE/remote/zonos-tts/config.json"
+    : > "$CASE/pm2.log"
+    EXTRA_ENV=("SKIP_MODEL_SYNC_IF_MATCH=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "模型同步跳过 (SKIP_MODEL_SYNC_IF_MATCH=1, 本地文件清单与上次同步一致): ming-tts"
+    assert_output_contains "模型本地清单未匹配或缺失，仍需 rsync 同步: zonos-tts"
+    assert_output_contains "rsync 同步完成: zonos-tts"
+    assert_files_equal "$CASE/remote/zonos-tts/config.json" "$CASE/work/models/zonos-tts/config.json"
+    assert_pm2_starts 2
+}
+
+test_model_sync_requires_manifest_not_directory_only() {
+    new_case fastboot_no_manifest
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    mkdir -p "$CASE/work/models/ming-tts" "$CASE/work/models/zonos-tts"
+    printf 'stale\n' > "$CASE/work/models/ming-tts/weights.bin"
+    EXTRA_ENV=("SKIP_MODEL_SYNC_IF_MATCH=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "模型本地清单未匹配或缺失，仍需 rsync 同步: ming-tts zonos-tts"
+    assert_output_contains "rsync 同步完成: ming-tts"
+    assert_output_contains "rsync 同步完成: zonos-tts"
+    assert_files_equal "$CASE/remote/ming-tts/weights.bin" "$CASE/work/models/ming-tts/weights.bin"
+    assert_files_equal "$CASE/remote/zonos-tts/weights.bin" "$CASE/work/models/zonos-tts/weights.bin"
+    assert_pm2_starts 2
+}
+
+test_uv_cache_missing_package_warns_without_offline() {
+    new_case uv_missing_online
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/decord-"*.dist-info
+    run_sync_case
+    assert_status 0
+    assert_output_contains "uv 离线缓存快检缺少关键包: decord"
+    assert_output_contains "修复步骤: 在无卡阶段不要设置 UV_OFFLINE=1"
+    assert_output_contains "当前未强制离线"
+    assert_output_contains "uv sync"
+    assert_pm2_starts 2
+}
+
+test_uv_cache_missing_package_offline_fails_with_hint() {
+    new_case uv_missing_offline
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/decord-"*.dist-info
+    EXTRA_ENV=("UV_OFFLINE=1")
+    run_sync_case
+    [ "$RUN_STATUS" -ne 0 ] || fail "UV_OFFLINE=1 且缓存缺关键包时应快速失败"
+    assert_output_contains "uv 离线缓存快检缺少关键包: decord"
+    assert_output_contains "当前设置 UV_OFFLINE=1 但缓存缺少关键包"
+    assert_output_contains "请先在无卡阶段预热 uv 缓存"
+    assert_pm2_not_started
+    if [ -s "$CASE/uv.log" ]; then
+        fail "离线缺包应在盲跑 uv sync 前拦截:\n$(cat "$CASE/uv.log")"
+    fi
+}
+
+test_uv_cache_metadata_only_counts_as_missing() {
+    new_case uv_metadata_only
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/decord-"*.dist-info
+    mkdir -p "$CASE/uv-cache/wheels-v6/pypi/decord" \
+        "$CASE/uv-cache/wheels-v6/index/abc123/decord"
+    : > "$CASE/uv-cache/wheels-v6/pypi/decord/0.6.0-py3-none-manylinux2010_x86_64.msgpack"
+    : > "$CASE/uv-cache/wheels-v6/pypi/decord/0.6.0-py3-none-manylinux2010_x86_64.http"
+    : > "$CASE/uv-cache/wheels-v6/index/abc123/decord/0.6.0-py3-none-manylinux2010_x86_64.msgpack"
+    ln -s "$CASE/uv-cache/nonexistent-target" \
+        "$CASE/uv-cache/wheels-v6/pypi/decord/0.6.0-py3-none-manylinux2010_x86_64-dangling"
+    EXTRA_ENV=("UV_OFFLINE=1")
+    run_sync_case
+    [ "$RUN_STATUS" -ne 0 ] || fail "仅存在 .msgpack/.http 元数据时不应判定缓存存在"
+    assert_output_contains "uv 离线缓存快检缺少关键包: decord"
+    assert_output_not_contains "uv 离线缓存快检通过"
+    assert_pm2_not_started
+}
+
+test_uv_cache_valid_symlink_counts_as_present() {
+    new_case uv_valid_symlink
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/decord-"*.dist-info
+    mkdir -p "$CASE/uv-cache/unpacked-decord" \
+        "$CASE/uv-cache/wheels-v6/pypi/decord"
+    ln -s "$CASE/uv-cache/unpacked-decord" \
+        "$CASE/uv-cache/wheels-v6/pypi/decord/0.6.0-py3-none-manylinux2010_x86_64"
+    EXTRA_ENV=("UV_OFFLINE=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "uv 离线缓存快检通过"
+    assert_pm2_starts 2
+}
+
+test_uv_lock_marker_rejects_non_current_python_version() {
+    new_case uv_lock_marker_reject
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/librosa-1.0.1.dist-info"
+    [ -d "$CASE/uv-cache/archive-v0/stub/librosa-0.11.0.dist-info" ] \
+        || fail "测试构造错误: 缺少 librosa 0.11.0 缓存"
+    EXTRA_ENV=("UV_OFFLINE=1")
+    run_sync_case
+    [ "$RUN_STATUS" -ne 0 ] || fail "仅缓存非当前 Python marker 的 librosa 版本时不应放行"
+    assert_output_contains "uv 离线缓存快检缺少关键包: librosa"
+    assert_output_not_contains "uv 离线缓存快检通过"
+    assert_pm2_not_started
+}
+
+test_uv_lock_marker_accepts_current_python_version() {
+    new_case uv_lock_marker_accept
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    rm -rf "$CASE/uv-cache/archive-v0/stub/librosa-0.11.0.dist-info"
+    [ -d "$CASE/uv-cache/archive-v0/stub/librosa-1.0.1.dist-info" ] \
+        || fail "测试构造错误: 缺少 librosa 1.0.1 缓存"
+    EXTRA_ENV=("UV_OFFLINE=1")
+    run_sync_case
+    assert_status 0
+    assert_output_contains "uv 离线缓存快检通过"
+    assert_pm2_starts 2
+}
+
+test_default_mode_resyncs_even_when_manifest_exists() {
+    new_case default_ignore_manifest
+    make_model_dir ming-tts
+    make_model_dir zonos-tts
+    EXTRA_ENV=("PREP_ONLY=1")
+    run_sync_case
+    assert_status 0
+    : > "$CASE/pm2.log"
+    EXTRA_ENV=()
+    run_sync_case
+    assert_status 0
+    assert_output_contains "增量空间需求: ming-tts"
+    assert_output_contains "Number of regular files transferred: 0"
+    assert_output_not_contains "本地文件清单匹配，跳过 rsync"
+    assert_pm2_starts 2
+}
+
 run_case() {
     local case_name="$1"
     if ( "$case_name" ); then
@@ -360,6 +674,20 @@ run_case test_source_deletion_cleans_local
 run_case test_unselected_model_dir_untouched
 run_case test_rsync_failure_fails_without_starting_service
 run_case test_missing_rsync_fails_fast
+run_case test_prep_only_skips_pm2_and_gpu
+run_case test_skip_code_sync_skips_git_alignment
+run_case test_default_code_sync_still_aligns
+run_case test_model_sync_skip_when_manifest_matches
+run_case test_model_sync_mismatch_syncs_only_changed_dir
+run_case test_model_sync_mismatch_detects_remote_change
+run_case test_model_sync_requires_manifest_not_directory_only
+run_case test_uv_cache_missing_package_warns_without_offline
+run_case test_uv_cache_missing_package_offline_fails_with_hint
+run_case test_uv_cache_metadata_only_counts_as_missing
+run_case test_uv_cache_valid_symlink_counts_as_present
+run_case test_uv_lock_marker_rejects_non_current_python_version
+run_case test_uv_lock_marker_accepts_current_python_version
+run_case test_default_mode_resyncs_even_when_manifest_exists
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

@@ -7,13 +7,17 @@
 #   TTS_MODELS="moss_local ming" bash start_tts.sh   # 多选时按顺序分配端口 8000, 8001, ...
 #   MyWorkDir=/root/autodl-tmp bash start_tts.sh     # 指定本地工作根目录（默认 = 脚本所在仓库的父目录）
 #   CONFIG=examples/configs/custom.yaml bash start_tts.sh  # 单模型覆盖配置；多选用 CONFIG_<KEY>
-#   SKIP_CODE_SYNC=1 bash start_tts.sh               # 跳过 git 同步（本地分支/固定 commit 验证）
+#   SKIP_CODE_SYNC=1 bash start_tts.sh               # 跳过 git 同步（无卡阶段已对齐后的有卡快启）
+#   PREP_ONLY=1 bash start_tts.sh                    # 无卡前置准备：同步代码/模型、预热 uv、清理陈旧 MPS 后干净退出，不启动 pm2/推理
+#   SKIP_MODEL_SYNC_IF_MATCH=1 bash start_tts.sh     # 本地模型目录与上次同步清单匹配时跳过 rsync（默认关闭）
 #   SYNC_PARALLEL=2 bash start_tts.sh                # 模型目录 rsync 并发上限（默认等于所选目录数）
 #   PM2_LOCK_FILE=/tmp/trans-deploy-pm2.lock bash start_tts.sh      # PM2 启动段文件锁路径
 #   PM2_LOCK_TIMEOUT_SECONDS=180 bash start_tts.sh                  # 等待 PM2 锁的超时秒数（默认 180）
 #   SGLANG_OMNI_MPS_STATE_ROOT=/tmp/sglang-omni-mps-root bash start_tts.sh  # MPS 状态根目录
 #   UV_SYNC_TIMEOUT_SECONDS=180 bash start_tts.sh                   # uv sync 超时秒数（默认 180）
 #   SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD=1.0 bash start_tts.sh  # KV 准入阈值覆盖/关闭（1.0/none/off 关闭；MOSS-TTS Local 默认 0.98）
+#   UV_CACHE_DIR=/path/to/uv-cache bash start_tts.sh                # 覆盖 uv 缓存目录（默认 $HOME/.cache/uv）
+#   UV_OFFLINE=1 bash start_tts.sh                                 # 复用离线缓存；启动前会快检关键包并给出缺包修复提示
 #
 # 注意：--model-path 始终由所选模型 key 或 MODEL_PATH_<KEY> 决定，会覆盖 YAML 里的 model_path；
 # 若使用自定义模型目录，请同时设置对应的 MODEL_PATH_<KEY>。
@@ -95,8 +99,8 @@ fi
 # --- 环境准备 ---
 # 强制优先加载系统自带的（更新的）C++ 基础库
 export LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
-# uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中。
-export UV_CACHE_DIR="$HOME/.cache/uv"
+# uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中；显式覆盖优先。
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
 # 缓存与 venv 跨盘时, 硬链接跨不过去, 明确用复制模式。
 export UV_LINK_MODE=copy
 
@@ -154,7 +158,9 @@ fi
 
 # --- 按显存选择默认配置（仅 moss_tts / moss_local 需要）---
 VRAM_MIB=""
-if command -v nvidia-smi &> /dev/null; then
+if [ "${PREP_ONLY:-0}" = "1" ]; then
+    echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（MOSS 配置按默认 prod 处理）"
+elif command -v nvidia-smi &> /dev/null; then
     VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
     if [ -z "$VRAM_MIB" ]; then
         echo "未读取到 GPU 显存，MOSS 配置回退到 prod"
@@ -297,10 +303,6 @@ for key in "${SELECTED_KEYS[@]}"; do
     log "  $key: 模型目录=$rel, 本地路径=$LOCAL_MODEL_ROOT/$rel, 配置=${cfg:-<内置默认>}"
 done
 
-if ! command -v rsync >/dev/null 2>&1; then
-    log "错误: 未找到 rsync，请先安装 rsync（如 apt-get install -y rsync）后重试"
-    exit 1
-fi
 if [ "${#MODEL_DIRS[@]}" -eq 0 ]; then
     log "错误: MODEL_DIRS 为空，不启动服务"
     exit 1
@@ -324,154 +326,249 @@ case "$SYNC_PARALLEL" in
         ;;
 esac
 
-for dir in "${MODEL_DIRS[@]}"; do
-    remote_dir="$REMOTE_MODEL_ROOT/$dir"
-    if [ ! -d "$remote_dir" ] || [ ! -r "$remote_dir" ]; then
-        log "错误: 找不到或无法读取模型源目录 $remote_dir"
-        exit 1
-    fi
-    if [ -z "$(find "$remote_dir" -type f -print -quit 2>/dev/null)" ]; then
-        log "错误: 模型源目录为空或不可读 $remote_dir"
-        exit 1
-    fi
-done
+SKIP_MODEL_SYNC_IF_MATCH="${SKIP_MODEL_SYNC_IF_MATCH:-0}"
+MODEL_SYNC_STATE_ROOT="$LOCAL_MODEL_ROOT/.start_tts_model_sync"
 
-SYNC_OPTIONS=(-a --delete --whole-file --inplace --no-compress)
-SYNC_STATS_PATTERN='^(Number of files|Number of created files|Number of deleted files|Number of regular files transferred|Total file size|Total transferred file size):'
+# 同步清单按 路径+类型+大小+mtime+符号链接目标 逐项列出，避免只看目录存在就误判。
+model_tree_listing() {
+    local root="$1"
+    (
+        set -o pipefail
+        cd "$root" || exit 1
+        find . -mindepth 1 -printf '%y\t%P\t%s\t%T@\t%l\n' | LC_ALL=C sort
+    )
+}
 
-# 空间校验按增量传输量计算：dry-run 只做元数据扫描，不写目标目录。
-if ! mkdir -p "$LOCAL_MODEL_ROOT"; then
-    log "错误: 无法创建本地模型根目录 $LOCAL_MODEL_ROOT"
-    exit 1
+model_dir_matches_sync_manifest() {
+    local dir="$1"
+    local local_dir="$LOCAL_MODEL_ROOT/$dir"
+    local remote_dir="$REMOTE_MODEL_ROOT/$dir"
+    local local_manifest="$MODEL_SYNC_STATE_ROOT/$dir.local.list"
+    local remote_manifest="$MODEL_SYNC_STATE_ROOT/$dir.remote.list"
+    local header="#remote_root $REMOTE_MODEL_ROOT"
+    [ -d "$local_dir" ] && [ -d "$remote_dir" ] || return 1
+    [ -r "$local_manifest" ] && [ -r "$remote_manifest" ] || return 1
+    [ "$(head -n 1 "$local_manifest")" = "$header" ] || return 1
+    [ "$(head -n 1 "$remote_manifest")" = "$header" ] || return 1
+    local actual_local actual_remote expected_local expected_remote
+    actual_local="$(printf '%s\n' "$header"; model_tree_listing "$local_dir")" || return 1
+    actual_remote="$(printf '%s\n' "$header"; model_tree_listing "$remote_dir")" || return 1
+    expected_local="$(cat "$local_manifest")" || return 1
+    expected_remote="$(cat "$remote_manifest")" || return 1
+    [ "$actual_local" = "$expected_local" ] && [ "$actual_remote" = "$expected_remote" ]
+}
+
+write_model_sync_manifest() {
+    local dir="$1"
+    local local_dir="$LOCAL_MODEL_ROOT/$dir"
+    local remote_dir="$REMOTE_MODEL_ROOT/$dir"
+    local local_manifest="$MODEL_SYNC_STATE_ROOT/$dir.local.list"
+    local remote_manifest="$MODEL_SYNC_STATE_ROOT/$dir.remote.list"
+    local header="#remote_root $REMOTE_MODEL_ROOT"
+    if ! mkdir -p "$(dirname "$local_manifest")"; then
+        return 1
+    fi
+    local local_tmp="$local_manifest.tmp.$$"
+    local remote_tmp="$remote_manifest.tmp.$$"
+    {
+        printf '%s\n' "$header"
+        model_tree_listing "$local_dir"
+    } > "$local_tmp" || {
+        rm -f "$local_tmp"
+        return 1
+    }
+    {
+        printf '%s\n' "$header"
+        model_tree_listing "$remote_dir"
+    } > "$remote_tmp" || {
+        rm -f "$local_tmp" "$remote_tmp"
+        return 1
+    }
+    if ! mv "$local_tmp" "$local_manifest" || ! mv "$remote_tmp" "$remote_manifest"; then
+        rm -f "$local_tmp" "$remote_tmp"
+        return 1
+    fi
+}
+
+declare -a DIRS_TO_SYNC=()
+declare -a MATCHED_SYNC_DIRS=()
+if [ "$SKIP_MODEL_SYNC_IF_MATCH" = "1" ]; then
+    for dir in "${MODEL_DIRS[@]}"; do
+        if model_dir_matches_sync_manifest "$dir"; then
+            MATCHED_SYNC_DIRS+=("$dir")
+        else
+            DIRS_TO_SYNC+=("$dir")
+        fi
+    done
+    if [ "${#MATCHED_SYNC_DIRS[@]}" -gt 0 ]; then
+        log "模型同步跳过 (SKIP_MODEL_SYNC_IF_MATCH=1, 本地文件清单与上次同步一致): ${MATCHED_SYNC_DIRS[*]}"
+    fi
+    if [ "${#DIRS_TO_SYNC[@]}" -gt 0 ]; then
+        log "模型本地清单未匹配或缺失，仍需 rsync 同步: ${DIRS_TO_SYNC[*]}"
+    fi
+else
+    DIRS_TO_SYNC=("${MODEL_DIRS[@]}")
 fi
-SYNC_BEGIN=$(date +%s)
-NEED_BYTES=0
-for dir in "${MODEL_DIRS[@]}"; do
-    remote_dir="$REMOTE_MODEL_ROOT/$dir"
-    local_dir="$LOCAL_MODEL_ROOT/$dir"
-    if ! mkdir -p "$(dirname "$local_dir")"; then
-        log "错误: 无法创建本地模型目录父路径 $(dirname "$local_dir")"
+
+if [ "${#DIRS_TO_SYNC[@]}" -gt 0 ]; then
+    if ! command -v rsync >/dev/null 2>&1; then
+        log "错误: 未找到 rsync，请先安装 rsync（如 apt-get install -y rsync）后重试"
         exit 1
     fi
-    if ! DRY_RUN_LOG=$(LC_ALL=C rsync "${SYNC_OPTIONS[@]}" --dry-run --stats "$remote_dir/" "$local_dir/" 2>&1); then
-        log "错误: 无法计算增量同步空间需求: $dir"
-        printf '%s\n' "$DRY_RUN_LOG" >&2
+    for dir in "${DIRS_TO_SYNC[@]}"; do
+        remote_dir="$REMOTE_MODEL_ROOT/$dir"
+        if [ ! -d "$remote_dir" ] || [ ! -r "$remote_dir" ]; then
+            log "错误: 找不到或无法读取模型源目录 $remote_dir"
+            exit 1
+        fi
+        if [ -z "$(find "$remote_dir" -type f -print -quit 2>/dev/null)" ]; then
+            log "错误: 模型源目录为空或不可读 $remote_dir"
+            exit 1
+        fi
+    done
+
+    SYNC_OPTIONS=(-a --delete --whole-file --inplace --no-compress)
+    SYNC_STATS_PATTERN='^(Number of files|Number of created files|Number of deleted files|Number of regular files transferred|Total file size|Total transferred file size):'
+
+    # 空间校验按增量传输量计算：dry-run 只做元数据扫描，不写目标目录。
+    if ! mkdir -p "$LOCAL_MODEL_ROOT"; then
+        log "错误: 无法创建本地模型根目录 $LOCAL_MODEL_ROOT"
         exit 1
     fi
-    transferred_bytes=$(printf '%s\n' "$DRY_RUN_LOG" | awk -F': ' '/^Total transferred file size:/ { gsub(/[^0-9]/, "", $2); print $2 }')
-    if [ -z "$transferred_bytes" ]; then
-        log "错误: 无法解析增量同步字节数: $dir"
-        printf '%s\n' "$DRY_RUN_LOG" >&2
+    SYNC_BEGIN=$(date +%s)
+    NEED_BYTES=0
+    for dir in "${DIRS_TO_SYNC[@]}"; do
+        remote_dir="$REMOTE_MODEL_ROOT/$dir"
+        local_dir="$LOCAL_MODEL_ROOT/$dir"
+        if ! mkdir -p "$(dirname "$local_dir")"; then
+            log "错误: 无法创建本地模型目录父路径 $(dirname "$local_dir")"
+            exit 1
+        fi
+        if ! DRY_RUN_LOG=$(LC_ALL=C rsync "${SYNC_OPTIONS[@]}" --dry-run --stats "$remote_dir/" "$local_dir/" 2>&1); then
+            log "错误: 无法计算增量同步空间需求: $dir"
+            printf '%s\n' "$DRY_RUN_LOG" >&2
+            exit 1
+        fi
+        transferred_bytes=$(printf '%s\n' "$DRY_RUN_LOG" | awk -F': ' '/^Total transferred file size:/ { gsub(/[^0-9]/, "", $2); print $2 }')
+        if [ -z "$transferred_bytes" ]; then
+            log "错误: 无法解析增量同步字节数: $dir"
+            printf '%s\n' "$DRY_RUN_LOG" >&2
+            exit 1
+        fi
+        NEED_BYTES=$(( NEED_BYTES + transferred_bytes ))
+        log "增量空间需求: $dir 需传输 $(mb "$transferred_bytes")"
+    done
+    if ! AVAIL_BYTES=$(df --output=avail -B1 "$LOCAL_MODEL_ROOT" | tail -n 1); then
+        log "错误: 无法读取本地盘可用空间 $LOCAL_MODEL_ROOT"
         exit 1
     fi
-    NEED_BYTES=$(( NEED_BYTES + transferred_bytes ))
-    log "增量空间需求: $dir 需传输 $(mb "$transferred_bytes")"
-done
-if ! AVAIL_BYTES=$(df --output=avail -B1 "$LOCAL_MODEL_ROOT" | tail -n 1); then
-    log "错误: 无法读取本地盘可用空间 $LOCAL_MODEL_ROOT"
-    exit 1
-fi
-case "$AVAIL_BYTES" in
-    ''|*[!0-9]*)
-        log "错误: 本地盘可用空间解析失败: $AVAIL_BYTES"
+    case "$AVAIL_BYTES" in
+        ''|*[!0-9]*)
+            log "错误: 本地盘可用空间解析失败: $AVAIL_BYTES"
+            exit 1
+            ;;
+        *)
+            ;;
+    esac
+    if [ "$NEED_BYTES" -ge "$AVAIL_BYTES" ]; then
+        log "错误: 本地盘空间不足: 本次增量需要 $(mb "$NEED_BYTES"), 可用 $(mb "$AVAIL_BYTES")"
         exit 1
-        ;;
-    *)
-        ;;
-esac
-if [ "$NEED_BYTES" -ge "$AVAIL_BYTES" ]; then
-    log "错误: 本地盘空间不足: 本次增量需要 $(mb "$NEED_BYTES"), 可用 $(mb "$AVAIL_BYTES")"
-    exit 1
-fi
-
-SYNC_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/start_tts_sync.XXXXXX") || {
-    log "错误: 无法创建 rsync 日志临时目录"
-    exit 1
-}
-cleanup_sync_logs() {
-    rm -rf "$SYNC_LOG_DIR"
-}
-trap cleanup_sync_logs EXIT
-
-run_model_dir_sync() {
-    local dir="$1" log_file="$2" timing_file="$3"
-    local begin_seconds end_seconds exit_code
-    begin_seconds=$(date +%s)
-    LC_ALL=C rsync "${SYNC_OPTIONS[@]}" --stats "$REMOTE_MODEL_ROOT/$dir/" "$LOCAL_MODEL_ROOT/$dir/" > "$log_file" 2>&1
-    exit_code=$?
-    end_seconds=$(date +%s)
-    printf '%s %s\n' "$begin_seconds" "$end_seconds" > "$timing_file"
-    return "$exit_code"
-}
-
-declare -a RUNNING_PIDS=()
-declare -a RUNNING_DIRS=()
-declare -A DIR_SYNC_STATUS=()
-declare -A DIR_SYNC_SECONDS=()
-declare -A DIR_SYNC_LOG=()
-declare -A DIR_SYNC_TIMING=()
-
-reap_one_sync_job() {
-    local pid="${RUNNING_PIDS[0]}"
-    local dir="${RUNNING_DIRS[0]}"
-    local exit_code=0
-    local begin_seconds=0 end_seconds=0
-    wait "$pid" || exit_code=$?
-    RUNNING_PIDS=("${RUNNING_PIDS[@]:1}")
-    RUNNING_DIRS=("${RUNNING_DIRS[@]:1}")
-    DIR_SYNC_STATUS["$dir"]="$exit_code"
-    if [ -r "${DIR_SYNC_TIMING[$dir]}" ]; then
-        read -r begin_seconds end_seconds < "${DIR_SYNC_TIMING[$dir]}"
-        DIR_SYNC_SECONDS["$dir"]=$(( end_seconds - begin_seconds ))
-    else
-        DIR_SYNC_SECONDS["$dir"]=0
     fi
-}
 
-job_index=0
-for dir in "${MODEL_DIRS[@]}"; do
-    while [ "${#RUNNING_PIDS[@]}" -ge "$SYNC_PARALLEL" ]; do
+    SYNC_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/start_tts_sync.XXXXXX") || {
+        log "错误: 无法创建 rsync 日志临时目录"
+        exit 1
+    }
+    cleanup_sync_logs() {
+        rm -rf "$SYNC_LOG_DIR"
+    }
+    trap cleanup_sync_logs EXIT
+
+    run_model_dir_sync() {
+        local dir="$1" log_file="$2" timing_file="$3"
+        local begin_seconds end_seconds exit_code
+        begin_seconds=$(date +%s)
+        LC_ALL=C rsync "${SYNC_OPTIONS[@]}" --stats "$REMOTE_MODEL_ROOT/$dir/" "$LOCAL_MODEL_ROOT/$dir/" > "$log_file" 2>&1
+        exit_code=$?
+        end_seconds=$(date +%s)
+        printf '%s %s\n' "$begin_seconds" "$end_seconds" > "$timing_file"
+        return "$exit_code"
+    }
+
+    declare -a RUNNING_PIDS=()
+    declare -a RUNNING_DIRS=()
+    declare -A DIR_SYNC_STATUS=()
+    declare -A DIR_SYNC_SECONDS=()
+    declare -A DIR_SYNC_LOG=()
+    declare -A DIR_SYNC_TIMING=()
+
+    reap_one_sync_job() {
+        local pid="${RUNNING_PIDS[0]}"
+        local dir="${RUNNING_DIRS[0]}"
+        local exit_code=0
+        local begin_seconds=0 end_seconds=0
+        wait "$pid" || exit_code=$?
+        RUNNING_PIDS=("${RUNNING_PIDS[@]:1}")
+        RUNNING_DIRS=("${RUNNING_DIRS[@]:1}")
+        DIR_SYNC_STATUS["$dir"]="$exit_code"
+        if [ -r "${DIR_SYNC_TIMING[$dir]}" ]; then
+            read -r begin_seconds end_seconds < "${DIR_SYNC_TIMING[$dir]}"
+            DIR_SYNC_SECONDS["$dir"]=$(( end_seconds - begin_seconds ))
+        else
+            DIR_SYNC_SECONDS["$dir"]=0
+        fi
+    }
+
+    job_index=0
+    for dir in "${DIRS_TO_SYNC[@]}"; do
+        while [ "${#RUNNING_PIDS[@]}" -ge "$SYNC_PARALLEL" ]; do
+            reap_one_sync_job
+        done
+        job_index=$((job_index + 1))
+        log_file="$SYNC_LOG_DIR/$job_index.log"
+        timing_file="$SYNC_LOG_DIR/$job_index.time"
+        DIR_SYNC_LOG["$dir"]="$log_file"
+        DIR_SYNC_TIMING["$dir"]="$timing_file"
+        log "开始 rsync 增量同步: $dir"
+        run_model_dir_sync "$dir" "$log_file" "$timing_file" &
+        RUNNING_PIDS+=("$!")
+        RUNNING_DIRS+=("$dir")
+    done
+    while [ "${#RUNNING_PIDS[@]}" -gt 0 ]; do
         reap_one_sync_job
     done
-    job_index=$((job_index + 1))
-    log_file="$SYNC_LOG_DIR/$job_index.log"
-    timing_file="$SYNC_LOG_DIR/$job_index.time"
-    DIR_SYNC_LOG["$dir"]="$log_file"
-    DIR_SYNC_TIMING["$dir"]="$timing_file"
-    log "开始 rsync 增量同步: $dir"
-    run_model_dir_sync "$dir" "$log_file" "$timing_file" &
-    RUNNING_PIDS+=("$!")
-    RUNNING_DIRS+=("$dir")
-done
-while [ "${#RUNNING_PIDS[@]}" -gt 0 ]; do
-    reap_one_sync_job
-done
 
-FAILED_DIRS=()
-for dir in "${MODEL_DIRS[@]}"; do
-    exit_code="${DIR_SYNC_STATUS[$dir]}"
-    seconds="${DIR_SYNC_SECONDS[$dir]}"
-    log_file="${DIR_SYNC_LOG[$dir]}"
-    if [ "$exit_code" -ne 0 ]; then
-        log "错误: rsync 同步失败: $dir (exit=$exit_code, 用时 ${seconds}s)"
-        while IFS= read -r line; do
-            printf '    %s\n' "$line"
-        done < "$log_file"
-        FAILED_DIRS+=("$dir")
-    else
-        log "rsync 同步完成: $dir (用时 ${seconds}s)"
-        grep -E "$SYNC_STATS_PATTERN" "$log_file" | while IFS= read -r line; do
-            printf '    %s\n' "$line"
-        done
+    FAILED_DIRS=()
+    for dir in "${DIRS_TO_SYNC[@]}"; do
+        exit_code="${DIR_SYNC_STATUS[$dir]}"
+        seconds="${DIR_SYNC_SECONDS[$dir]}"
+        log_file="${DIR_SYNC_LOG[$dir]}"
+        if [ "$exit_code" -ne 0 ]; then
+            log "错误: rsync 同步失败: $dir (exit=$exit_code, 用时 ${seconds}s)"
+            while IFS= read -r line; do
+                printf '    %s\n' "$line"
+            done < "$log_file"
+            FAILED_DIRS+=("$dir")
+        else
+            log "rsync 同步完成: $dir (用时 ${seconds}s)"
+            grep -E "$SYNC_STATS_PATTERN" "$log_file" | while IFS= read -r line; do
+                printf '    %s\n' "$line"
+            done
+            if ! write_model_sync_manifest "$dir"; then
+                log "警告: 写入模型同步清单失败: $dir (不影响本次启动)"
+            fi
+        fi
+    done
+    SYNC_SECONDS=$(( $(date +%s) - SYNC_BEGIN ))
+    if [ "${#FAILED_DIRS[@]}" -gt 0 ]; then
+        log "错误: 模型同步失败 (${FAILED_DIRS[*]}), 总用时 ${SYNC_SECONDS}s, 不启动服务"
+        exit 1
     fi
-done
-SYNC_SECONDS=$(( $(date +%s) - SYNC_BEGIN ))
-if [ "${#FAILED_DIRS[@]}" -gt 0 ]; then
-    log "错误: 模型同步失败 (${FAILED_DIRS[*]}), 总用时 ${SYNC_SECONDS}s, 不启动服务"
-    exit 1
+    log "模型同步完成: 总用时 ${SYNC_SECONDS}s (含增量空间扫描), 预计传输 $(mb "$NEED_BYTES"), 并发上限 $SYNC_PARALLEL"
+    rm -rf "$SYNC_LOG_DIR"
+else
+    log "模型同步完成: 全部 ${#MODEL_DIRS[@]} 个目录本地文件清单匹配，跳过 rsync (用时 0s)"
 fi
-log "模型同步完成: 总用时 ${SYNC_SECONDS}s (含增量空间扫描), 预计传输 $(mb "$NEED_BYTES"), 并发上限 $SYNC_PARALLEL"
-rm -rf "$SYNC_LOG_DIR"
 
 # 运行时只允许从本地盘加载模型；网盘仅作为所选路径的同步复制源。
 export MODEL_ROOT_DIR="$LOCAL_MODEL_ROOT"
@@ -508,6 +605,299 @@ if ! command -v timeout > /dev/null 2>&1; then
     log "错误: 未找到 timeout 命令(coreutils)，无法为 uv sync 设置超时"
     exit 1
 fi
+# 离线前快检 uv 缓存关键包：decord 在私有镜像曾缺失，音频链路其它 wheel 一并覆盖。
+UV_CACHE_KEY_PACKAGES=(decord av soundfile soxr librosa torchaudio torchcodec safetensors)
+
+detect_uv_cache_python_version() {
+    local python_bin=""
+    if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+        python_bin="$REPO_DIR/.venv/bin/python"
+    elif command -v python3 > /dev/null 2>&1; then
+        python_bin="python3"
+    elif command -v python > /dev/null 2>&1; then
+        python_bin="python"
+    else
+        return 1
+    fi
+    "$python_bin" -c 'import sys; print("{}.{}.{}".format(*sys.version_info[:3]))' 2>/dev/null
+}
+
+uv_lock_package_entries() {
+    local package="$1"
+    local python_full_version="${2:-}"
+    [ -f "$REPO_DIR/uv.lock" ] || return 0
+    awk -v pkg="$package" -v pyfull="$python_full_version" \
+        -v sysplat="$UV_CACHE_SYS_PLATFORM" -v sysname="$UV_CACHE_PLATFORM_SYSTEM" \
+        -v machine="$UV_CACHE_PLATFORM_MACHINE" '
+        function trim(text) {
+            sub(/^[ \t]+/, "", text)
+            sub(/[ \t]+$/, "", text)
+            return text
+        }
+        function compare_versions(left, right,   la, lb, count, idx, lv, rv) {
+            split(left, la, ".")
+            split(right, lb, ".")
+            count = length(la)
+            if (length(lb) > count) count = length(lb)
+            for (idx = 1; idx <= count; idx++) {
+                lv = (idx <= length(la)) ? la[idx] + 0 : 0
+                rv = (idx <= length(lb)) ? lb[idx] + 0 : 0
+                if (lv < rv) return -1
+                if (lv > rv) return 1
+            }
+            return 0
+        }
+        function apply_operator(cmp, op) {
+            if (op == ">=") return cmp >= 0
+            if (op == "<=") return cmp <= 0
+            if (op == ">") return cmp > 0
+            if (op == "<") return cmp < 0
+            if (op == "==") return cmp == 0
+            if (op == "!=") return cmp != 0
+            return 0
+        }
+        function eval_marker(expr,   cond, conditions, cond_count, idx, tokens, token_count, variable, op, value, cmp, equal) {
+            expr = trim(expr)
+            if (expr == "") return 2
+            if (expr ~ /[()]/ || expr ~ / or / || expr ~ / not / || expr ~ / in /) return 2
+            cond_count = split(expr, conditions, / and /)
+            for (idx = 1; idx <= cond_count; idx++) {
+                cond = trim(conditions[idx])
+                token_count = split(cond, tokens, /[ \t]+/)
+                if (token_count != 3) return 2
+                variable = tokens[1]
+                op = tokens[2]
+                value = tokens[3]
+                if (value !~ /^\047[^\047]*\047$/) return 2
+                gsub(/\047/, "", value)
+                if (op != ">=" && op != "<=" && op != ">" && op != "<" && op != "==" && op != "!=") return 2
+                if (variable == "python_full_version" || variable == "python_version") {
+                    if (pyfull == "") return 2
+                    if (variable == "python_full_version") {
+                        cmp = compare_versions(pyfull, value)
+                    } else {
+                        short_py = pyfull
+                        sub(/\.[0-9]+$/, "", short_py)
+                        cmp = compare_versions(short_py, value)
+                    }
+                    if (!apply_operator(cmp, op)) return 1
+                } else if (variable == "sys_platform" || variable == "platform_system" || variable == "platform_machine") {
+                    if (op != "==" && op != "!=") return 2
+                    if (variable == "sys_platform") actual = sysplat
+                    else if (variable == "platform_system") actual = sysname
+                    else actual = machine
+                    if (actual == "") return 2
+                    equal = (actual == value) ? 1 : 0
+                    if (op == "==" && !equal) return 1
+                    if (op == "!=" && equal) return 1
+                } else {
+                    return 2
+                }
+            }
+            return 0
+        }
+        function finish_block(   marker_index, marker_result, matched_any, unknown_any) {
+            if (in_block && matched) {
+                print "ALL\t" version
+                if (marker_count == 0) {
+                    print "VERSION\t" version
+                } else {
+                    matched_any = 0
+                    unknown_any = 0
+                    for (marker_index = 1; marker_index <= marker_count; marker_index++) {
+                        marker_result = eval_marker(markers[marker_index])
+                        if (marker_result == 0) matched_any = 1
+                        else if (marker_result == 2) unknown_any = 1
+                    }
+                    if (unknown_any) print "UNKNOWN\t" version
+                    else if (matched_any) print "VERSION\t" version
+                }
+            }
+            in_block = 0
+            matched = 0
+            version = ""
+            in_markers = 0
+            marker_count = 0
+        }
+        $0 == "[[package]]" {
+            finish_block()
+            in_block = 1
+            next
+        }
+        in_block && !matched && $0 == "name = \"" pkg "\"" {
+            matched = 1
+            next
+        }
+        in_block && matched && /^version = "/ {
+            version = $0
+            sub(/^version = "/, "", version)
+            sub(/"$/, "", version)
+            next
+        }
+        in_block && matched && /^resolution-markers = \[/ {
+            in_markers = 1
+            next
+        }
+        in_markers && /^\]/ {
+            in_markers = 0
+            next
+        }
+        in_markers {
+            marker_line = $0
+            sub(/^[ \t]*"/, "", marker_line)
+            sub(/",[ \t]*$/, "", marker_line)
+            sub(/"[ \t]*$/, "", marker_line)
+            markers[++marker_count] = marker_line
+            next
+        }
+        END {
+            finish_block()
+        }
+    ' "$REPO_DIR/uv.lock"
+}
+
+uv_cache_has_artifact_for_version() {
+    local package="$1"
+    local version="$2"
+    local normalized="${package//-/_}"
+    local dist_version="$version"
+    local wheel_prefix="${version}-"
+    if [ -z "$version" ]; then
+        dist_version="*"
+        wheel_prefix=""
+    fi
+    local cache_dir candidate entry
+    for cache_dir in "$UV_CACHE_DIR"/archive-v0; do
+        [ -d "$cache_dir" ] || continue
+        if find "$cache_dir" -maxdepth 3 -type d \
+            \( -name "${package}-${dist_version}.dist-info" -o -name "${normalized}-${dist_version}.dist-info" \) \
+            -print -quit 2>/dev/null | grep -q .; then
+            return 0
+        fi
+    done
+    for cache_dir in "$UV_CACHE_DIR"/wheels-v*; do
+        [ -d "$cache_dir" ] || continue
+        for candidate in "$cache_dir/pypi/$package" "$cache_dir"/index/*/"$package"; do
+            [ -d "$candidate" ] || continue
+            while IFS= read -r entry; do
+                [ -n "$entry" ] || continue
+                case "$entry" in
+                    *.msgpack|*.http)
+                        continue
+                        ;;
+                esac
+                if [ -L "$entry" ]; then
+                    [ -e "$entry" ] && return 0
+                    continue
+                fi
+                if [ -f "$entry" ] && [ -s "$entry" ]; then
+                    case "$entry" in
+                        *.whl)
+                            return 0
+                            ;;
+                    esac
+                fi
+            done < <(find "$candidate" -mindepth 1 -maxdepth 1 -name "${wheel_prefix}*" -print 2>/dev/null)
+        done
+    done
+    return 1
+}
+
+uv_cache_has_package() {
+    local package="$1"
+    local -a entries=()
+    local -a selected_versions=()
+    local -a all_versions=()
+    local -A seen_all=()
+    local line version unknown_marker=0 strict_all=0
+    [ -d "$UV_CACHE_DIR" ] || return 1
+    if [ ! -f "$REPO_DIR/uv.lock" ]; then
+        selected_versions=("")
+    else
+        mapfile -t entries < <(uv_lock_package_entries "$package" "${UV_CACHE_PYTHON_VERSION:-}")
+        [ "${#entries[@]}" -gt 0 ] || return 1
+        for line in "${entries[@]}"; do
+            case "$line" in
+                VERSION$'\t'*)
+                    version="${line#*$'\t'}"
+                    selected_versions+=("$version")
+                    if [ -z "${seen_all[$version]:-}" ]; then
+                        seen_all["$version"]=1
+                        all_versions+=("$version")
+                    fi
+                    ;;
+                ALL$'\t'*|UNKNOWN$'\t'*)
+                    version="${line#*$'\t'}"
+                    if [ -z "${seen_all[$version]:-}" ]; then
+                        seen_all["$version"]=1
+                        all_versions+=("$version")
+                    fi
+                    ;;
+            esac
+            case "$line" in
+                UNKNOWN$'\t'*) unknown_marker=1 ;;
+            esac
+        done
+        [ "${#all_versions[@]}" -gt 0 ] || return 1
+        if [ "$unknown_marker" -eq 1 ] || [ "${#selected_versions[@]}" -gt 1 ] || [ "${#selected_versions[@]}" -eq 0 ]; then
+            strict_all=1
+            if [ "$unknown_marker" -eq 1 ] || [ "${#selected_versions[@]}" -gt 1 ]; then
+                log "警告: 无法唯一确定 $package 对当前 Python marker 的版本，要求 uv.lock 中全部版本均在缓存中: ${all_versions[*]}"
+            fi
+            selected_versions=("${all_versions[@]}")
+        fi
+    fi
+    if [ "$strict_all" -eq 1 ]; then
+        for version in "${selected_versions[@]}"; do
+            if ! uv_cache_has_artifact_for_version "$package" "$version"; then
+                return 1
+            fi
+        done
+        return 0
+    fi
+    for version in "${selected_versions[@]}"; do
+        if uv_cache_has_artifact_for_version "$package" "$version"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_uv_offline_cache() {
+    local -a missing_packages=()
+    local package
+    UV_CACHE_SYS_PLATFORM="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+    UV_CACHE_PLATFORM_SYSTEM="$(uname -s 2>/dev/null)"
+    UV_CACHE_PLATFORM_MACHINE="$(uname -m 2>/dev/null)"
+    UV_CACHE_PYTHON_VERSION="$(detect_uv_cache_python_version || true)"
+    if [ -z "$UV_CACHE_PYTHON_VERSION" ]; then
+        log "警告: 无法确定当前 Python 版本，uv 缓存快检对 uv.lock 多版本 marker 包要求全部版本均在缓存中"
+    fi
+    for package in "${UV_CACHE_KEY_PACKAGES[@]}"; do
+        if ! uv_cache_has_package "$package"; then
+            missing_packages+=("$package")
+        fi
+    done
+    if [ "${#missing_packages[@]}" -eq 0 ]; then
+        log "uv 离线缓存快检通过: 关键包齐全 (${UV_CACHE_KEY_PACKAGES[*]})"
+        return 0
+    fi
+    local missing_list="${missing_packages[*]}"
+    log "uv 离线缓存快检缺少关键包: $missing_list (UV_CACHE_DIR=$UV_CACHE_DIR)"
+    log "修复步骤: 在无卡阶段不要设置 UV_OFFLINE=1，执行 PREP_ONLY=1 bash start_tts.sh 预热依赖；或按 uv.lock 先执行 uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple 补齐上述包"
+    case "${UV_OFFLINE:-}" in
+        1|true|TRUE|yes|YES)
+            log "错误: 当前设置 UV_OFFLINE=$UV_OFFLINE 但缓存缺少关键包 ($missing_list)，继续离线同步必然失败；请先在无卡阶段预热 uv 缓存"
+            exit 1
+            ;;
+        *)
+            log "当前未强制离线，uv sync 会联网补齐缺失关键包；若网络不可用请先按上方步骤预热缓存"
+            ;;
+    esac
+}
+
+check_uv_offline_cache
+
 log "同步依赖: uv sync (超时 ${UV_SYNC_TIMEOUT_SECONDS}s)"
 # 用 --frozen: 版本完全按仓库里的 uv.lock。谁改了 pyproject 没跑 uv lock,
 # 启动会当场失败, 不会静默装出另一组版本, 缓存也就不会被悄悄换掉。
@@ -716,6 +1106,17 @@ clean_stale_mps_state_if_safe() {
 }
 
 clean_stale_mps_state_if_safe
+
+if [ "${PREP_ONLY:-0}" = "1" ]; then
+    if ! flock -u 9; then
+        log "错误: 释放 PM2 启动锁失败: $PM2_LOCK_FILE"
+        exit 1
+    fi
+    exec 9>&-
+    log "已释放 PM2 启动锁: $PM2_LOCK_FILE"
+    log "PREP_ONLY=1 无卡前置准备完成: 代码与模型已对齐、uv 依赖已预热、陈旧 MPS 状态已处理；未调用 pm2、未启动 GPU 推理进程"
+    exit 0
+fi
 
 if ! command -v pm2 > /dev/null 2>&1; then
     if ! command -v npm > /dev/null 2>&1; then
