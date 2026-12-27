@@ -80,6 +80,7 @@ EOF
     chmod +x "$CASE/bin/git" "$CASE/bin/nvidia-smi" "$CASE/bin/uv" "$CASE/bin/pm2"
     UV_STUB_SLEEP_SECONDS=""
     UV_STUB_EXIT=0
+    UV_DEFAULT_INDEX=""
     UV_SYNC_TIMEOUT_SECONDS=10
     PM2_LOCK_TIMEOUT_SECONDS=10
     STUB_PM2_START_SLEEP_SECONDS=0
@@ -92,59 +93,40 @@ EOF
 run_script() {
     local run_mode="${1:-normal}"
     local local_model_root="$TEST_LOCAL_MODEL_ROOT"
+    local -a env_args=(
+        PATH="$CASE/bin:$PATH"
+        HOME="$CASE/home"
+        TMPDIR="$CASE/tmp"
+        SKIP_CODE_SYNC=1
+        MyWorkDir="$CASE/work"
+        REMOTE_MODEL_ROOT="$CASE/remote"
+        LOCAL_MODEL_ROOT="$local_model_root"
+        TTS_MODELS=ming
+        MODEL_PATH_MING=ming-tts
+        PM2_CALL_LOG="$CASE/pm2-call.log"
+        PM2_EVENT_LOG="$CASE/pm2-event.log"
+        PM2_LOGS_MARKER="$PM2_LOGS_MARKER"
+        PM2_LOGS_STOP_FILE="$PM2_LOGS_STOP_FILE"
+        PM2_LOCK_FILE="$CASE/tmp/trans-deploy-pm2.lock"
+        PM2_LOCK_TIMEOUT_SECONDS="$PM2_LOCK_TIMEOUT_SECONDS"
+        SGLANG_OMNI_MPS_STATE_ROOT="$CASE/tmp/sglang-omni-mps-root"
+        UV_STUB_LOG="$CASE/uv.log"
+        UV_STUB_SLEEP_SECONDS="$UV_STUB_SLEEP_SECONDS"
+        UV_STUB_EXIT="$UV_STUB_EXIT"
+        UV_SYNC_TIMEOUT_SECONDS="$UV_SYNC_TIMEOUT_SECONDS"
+        STUB_PM2_START_SLEEP_SECONDS="$STUB_PM2_START_SLEEP_SECONDS"
+        TEST_RUN_ID="$TEST_RUN_ID"
+    )
+    if [ -n "${UV_DEFAULT_INDEX:-}" ]; then
+        env_args+=("UV_DEFAULT_INDEX=$UV_DEFAULT_INDEX")
+    fi
     case "$run_mode" in
         normal)
-            OUTPUT="$(timeout 30 env -i \
-                PATH="$CASE/bin:$PATH" \
-                HOME="$CASE/home" \
-                TMPDIR="$CASE/tmp" \
-                SKIP_CODE_SYNC=1 \
-                MyWorkDir="$CASE/work" \
-                REMOTE_MODEL_ROOT="$CASE/remote" \
-                LOCAL_MODEL_ROOT="$local_model_root" \
-                TTS_MODELS=ming \
-                MODEL_PATH_MING=ming-tts \
-                PM2_CALL_LOG="$CASE/pm2-call.log" \
-                PM2_EVENT_LOG="$CASE/pm2-event.log" \
-                PM2_LOGS_MARKER="$PM2_LOGS_MARKER" \
-                PM2_LOGS_STOP_FILE="$PM2_LOGS_STOP_FILE" \
-                PM2_LOCK_FILE="$CASE/tmp/trans-deploy-pm2.lock" \
-                PM2_LOCK_TIMEOUT_SECONDS="$PM2_LOCK_TIMEOUT_SECONDS" \
-                SGLANG_OMNI_MPS_STATE_ROOT="$CASE/tmp/sglang-omni-mps-root" \
-                UV_STUB_LOG="$CASE/uv.log" \
-                UV_STUB_SLEEP_SECONDS="$UV_STUB_SLEEP_SECONDS" \
-                UV_STUB_EXIT="$UV_STUB_EXIT" \
-                UV_SYNC_TIMEOUT_SECONDS="$UV_SYNC_TIMEOUT_SECONDS" \
-                STUB_PM2_START_SLEEP_SECONDS="$STUB_PM2_START_SLEEP_SECONDS" \
-                TEST_RUN_ID="$TEST_RUN_ID" \
-                bash "$CASE/repo/start_tts.sh" 2>&1)"
+            OUTPUT="$(timeout 30 env -i "${env_args[@]}" bash "$CASE/repo/start_tts.sh" 2>&1)"
             RUN_STATUS=$?
             ;;
         self_text)
-            OUTPUT="$(timeout 30 env -i \
-                PATH="$CASE/bin:$PATH" \
-                HOME="$CASE/home" \
-                TMPDIR="$CASE/tmp" \
-                SKIP_CODE_SYNC=1 \
-                MyWorkDir="$CASE/work" \
-                REMOTE_MODEL_ROOT="$CASE/remote" \
-                LOCAL_MODEL_ROOT="$local_model_root" \
-                TTS_MODELS=ming \
-                MODEL_PATH_MING=ming-tts \
-                PM2_CALL_LOG="$CASE/pm2-call.log" \
-                PM2_EVENT_LOG="$CASE/pm2-event.log" \
-                PM2_LOGS_MARKER="$PM2_LOGS_MARKER" \
-                PM2_LOGS_STOP_FILE="$PM2_LOGS_STOP_FILE" \
-                PM2_LOCK_FILE="$CASE/tmp/trans-deploy-pm2.lock" \
-                PM2_LOCK_TIMEOUT_SECONDS="$PM2_LOCK_TIMEOUT_SECONDS" \
-                SGLANG_OMNI_MPS_STATE_ROOT="$CASE/tmp/sglang-omni-mps-root" \
-                UV_STUB_LOG="$CASE/uv.log" \
-                UV_STUB_SLEEP_SECONDS="$UV_STUB_SLEEP_SECONDS" \
-                UV_STUB_EXIT="$UV_STUB_EXIT" \
-                UV_SYNC_TIMEOUT_SECONDS="$UV_SYNC_TIMEOUT_SECONDS" \
-                STUB_PM2_START_SLEEP_SECONDS="$STUB_PM2_START_SLEEP_SECONDS" \
-                TEST_RUN_ID="$TEST_RUN_ID" \
-                bash -c 'bash "$1"' 'self-test # sgl-omni serve nvidia-cuda-mps' "$CASE/repo/start_tts.sh" 2>&1)"
+            OUTPUT="$(timeout 30 env -i "${env_args[@]}" bash -c 'bash "$1"' 'self-test # sgl-omni serve nvidia-cuda-mps' "$CASE/repo/start_tts.sh" 2>&1)"
             RUN_STATUS=$?
             ;;
         *)
@@ -357,6 +339,31 @@ test_uv_sync_failure_fails_fast() {
     assert_pm2_not_called
 }
 
+test_uv_sync_default_index_is_huaweicloud() {
+    new_case uv_default_index
+
+    run_script normal
+
+    assert_status 0
+    case "$(cat "$CASE/uv.log")" in
+        *"args=sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple"*) ;;
+        *) fail "默认 uv sync 应使用华为云源:\n$(cat "$CASE/uv.log")" ;;
+    esac
+}
+
+test_uv_sync_honors_uv_default_index() {
+    new_case uv_custom_index
+    UV_DEFAULT_INDEX="https://mirror.example/simple"
+
+    run_script normal
+
+    assert_status 0
+    case "$(cat "$CASE/uv.log")" in
+        *"args=sync --frozen --index https://mirror.example/simple"*) ;;
+        *) fail "设置 UV_DEFAULT_INDEX 时应透传给 uv sync --index:\n$(cat "$CASE/uv.log")" ;;
+    esac
+}
+
 test_ecosystem_preserves_kv_admission_env() {
     new_case ecosystem_kv_admission_env
     cp "$REPO_DIR/ecosystem.config.cjs" "$CASE/repo/ecosystem.config.cjs"
@@ -409,6 +416,8 @@ run_case test_pm2_lock_timeout_fails_fast
 run_case test_pm2_lock_released_before_logs_streaming
 run_case test_uv_sync_timeout_fails_fast
 run_case test_uv_sync_failure_fails_fast
+run_case test_uv_sync_default_index_is_huaweicloud
+run_case test_uv_sync_honors_uv_default_index
 run_case test_ecosystem_preserves_kv_admission_env
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"

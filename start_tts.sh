@@ -18,6 +18,7 @@
 #   SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD=1.0 bash start_tts.sh  # KV 准入阈值覆盖/关闭（1.0/none/off 关闭；MOSS-TTS Local 默认 0.98）
 #   UV_CACHE_DIR=/path/to/uv-cache bash start_tts.sh                # 覆盖 uv 缓存目录（默认 $HOME/.cache/uv）
 #   UV_OFFLINE=1 bash start_tts.sh                                 # 复用离线缓存；启动前会快检关键包并给出缺包修复提示
+#   UV_DEFAULT_INDEX=https://mirror.example/simple bash start_tts.sh  # 覆盖 uv sync 包源（默认华为云 PyPI 镜像）
 #
 # 注意：--model-path 始终由所选模型 key 或 MODEL_PATH_<KEY> 决定，会覆盖 YAML 里的 model_path；
 # 若使用自定义模型目录，请同时设置对应的 MODEL_PATH_<KEY>。
@@ -590,10 +591,11 @@ else
 fi
 log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR; 使用路径: ${MODEL_DIRS[*]})"
 
-# 依赖同步(华为云镜像)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
+# 依赖同步(默认华为云镜像, 可用 UV_DEFAULT_INDEX 覆盖)。必须在 cd 之后执行,否则 uv 作用在调用者的 cwd 上。
 # 镜像地址换掉会让缓存键对不上, 全量重下; 统一一处改。
 # 不强制 UV_OFFLINE=1: 缓存缺 wheel 时离线模式会秒退; 用明确超时暴露网络/缓存问题,
 # 无卡阶段需提前预热并校验 uv 缓存。
+UV_SYNC_INDEX="${UV_DEFAULT_INDEX:-https://repo.huaweicloud.com/repository/pypi/simple}"
 UV_SYNC_TIMEOUT_SECONDS="${UV_SYNC_TIMEOUT_SECONDS:-180}"
 case "$UV_SYNC_TIMEOUT_SECONDS" in
     ''|*[!0-9]*|0)
@@ -884,7 +886,7 @@ check_uv_offline_cache() {
     fi
     local missing_list="${missing_packages[*]}"
     log "uv 离线缓存快检缺少关键包: $missing_list (UV_CACHE_DIR=$UV_CACHE_DIR)"
-    log "修复步骤: 在无卡阶段不要设置 UV_OFFLINE=1，执行 PREP_ONLY=1 bash start_tts.sh 预热依赖；或按 uv.lock 先执行 uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple 补齐上述包"
+    log "修复步骤: 在无卡阶段不要设置 UV_OFFLINE=1，执行 PREP_ONLY=1 bash start_tts.sh 预热依赖；或按 uv.lock 先执行 uv sync --frozen --index $UV_SYNC_INDEX 补齐上述包（默认华为云源，可用 UV_DEFAULT_INDEX 覆盖）"
     case "${UV_OFFLINE:-}" in
         1|true|TRUE|yes|YES)
             log "错误: 当前设置 UV_OFFLINE=$UV_OFFLINE 但缓存缺少关键包 ($missing_list)，继续离线同步必然失败；请先在无卡阶段预热 uv 缓存"
@@ -901,7 +903,7 @@ check_uv_offline_cache
 log "同步依赖: uv sync (超时 ${UV_SYNC_TIMEOUT_SECONDS}s)"
 # 用 --frozen: 版本完全按仓库里的 uv.lock。谁改了 pyproject 没跑 uv lock,
 # 启动会当场失败, 不会静默装出另一组版本, 缓存也就不会被悄悄换掉。
-timeout --kill-after=10 "$UV_SYNC_TIMEOUT_SECONDS" uv sync --frozen --index https://repo.huaweicloud.com/repository/pypi/simple
+timeout --kill-after=10 "$UV_SYNC_TIMEOUT_SECONDS" uv sync --frozen --index "$UV_SYNC_INDEX"
 uv_sync_exit=$?
 if [ "$uv_sync_exit" -ne 0 ]; then
     if [ "$uv_sync_exit" -eq 124 ] || [ "$uv_sync_exit" -eq 137 ]; then
