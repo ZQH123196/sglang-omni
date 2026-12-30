@@ -1,5 +1,6 @@
-# MOSS-TTS Local 生产非流式配置（H200 / A100-80G 多进程布局）
+# MOSS-TTS Local 非流式配置（H200 / A100-80G 多进程布局；显式覆盖用）
 # 用法: sgl-omni serve --config examples/configs/moss_tts_local_prod.yaml ...
+# 说明: start_tts.sh 对 80GB+ 已锁定默认 dp2，本配置不再自动选中，仅作显式 CONFIG / CONFIG_MOSS_LOCAL 覆盖。
 # 非流式生产关闭 vocoder CUDA Graph，把显存留给解码。
 # 上游 colocated 默认 AR 预算为 0.67；这里显式下调 tts_engine 到 0.60 留出显存余量
 # （preprocessing 沿用 0.15、vocoder 沿用 0.18，三阶段合计 0.93）。

@@ -209,15 +209,15 @@ if schedule_batch.is_prefill_only:
 |---|---|---|
 | A100-80G / H100 / H200 (80G+) | `moss_tts_prod.yaml` | gpu_fraction=0.60, max_running=1024, cuda_graph_max_bs=1024, prefill=35000 |
 | A6000 (48G) | `moss_tts_48gb.yaml` | gpu_fraction=0.60, max_running=8, prefill=16384 |
-| 96GB 默认多副本 (Pro 6000，冠军 C-2) | `moss_tts_local_96gb_dp2.yaml` | N=2 + weight_share + mps on, gpu_fraction=0.44/副本, max_running=256, cuda_graph_max_bs=256（旧 `moss_tts_local_96gb_dp3.yaml` N=3/1024/1024 已 DEPRECATED 仅参考） |
-| A100-80G / H100 / H200 (80G+) local | `moss_tts_local_prod.yaml` | gpu_fraction=0.60, max_running=1024, cuda_graph_max_bs=1024, prefill=32768 |
+| 80GB+ / 96GB 默认多副本 (A100-80GB / H100 / H200 / Pro 6000，冠军 C-2) | `moss_tts_local_96gb_dp2.yaml` | N=2 + weight_share + mps on, gpu_fraction=0.44/副本, max_running=256, cuda_graph_max_bs=256（`start_tts.sh` >=78000 MiB 或未知回退锁定默认；旧 `moss_tts_local_96gb_dp3.yaml` N=3/1024/1024 已 DEPRECATED 仅参考） |
+| A100-80G / H100 / H200 (80G+) local 显式覆盖 | `moss_tts_local_prod.yaml` | gpu_fraction=0.60, max_running=1024, cuda_graph_max_bs=1024, prefill=32768（仅 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖，不再自动选中） |
 | A6000 (48G) local | `moss_tts_local_48gb.yaml` | gpu_fraction=0.60, max_running=8, mps off, prefill=16384 |
 | RTX 5090 (32G) | `moss_tts_32gb.yaml`（上游） | single-process, concurrency=1 |
 | RTX 4090 (24G) 及以下 | `moss_tts_24gb.yaml`（上游） | single-process, concurrency=1 |
 
 moss_tts 分档由 `start_tts.sh` 按 `nvidia-smi` 报的 **MiB** 判定：`>=80000` prod、`>=46000` 48gb、
-`>=30000` 32gb、其余 24gb。moss_tts_local：`>=90000` 96gb_dp2（冠军默认，256/256）、`>=80000` 或未知 prod、
-`>=46000` 48gb、其余上游 non_streaming；默认 `TTS_MODELS=moss_local`。用 MiB 而不是 GB 是因为整除截断会把 80G 卡（81920 MiB）算成
+`>=30000` 32gb、其余 24gb。moss_tts_local：`>=78000`（80GB+，含 A100-80GB 约 81920 MiB）或未知统一 `96gb_dp2`（锁定默认，256/256）、
+`>=46000` 48gb、其余上游 non_streaming；`moss_tts_local_prod.yaml` 仅作显式 CONFIG / CONFIG_MOSS_LOCAL 覆盖，不再自动选中；默认 `TTS_MODELS=moss_local`。用 MiB 而不是 GB 是因为整除截断会把 80G 卡（81920 MiB）算成
 79/80 GB，从而误落到 48G 配置。
 
 ## 部署注意
@@ -227,7 +227,7 @@ moss_tts 分档由 `start_tts.sh` 按 `nvidia-smi` 报的 **MiB** 判定：`>=80
 - 模型同步使用 `rsync -a --delete --whole-file --inplace --no-compress`，多个所选模型目录并发执行（`SYNC_PARALLEL` 控制并发上限，默认等于所选目录数）；`rsync` 按 `size+mtime` 增量判断，未变文件跳过，同大小改内容会重传，源端删除的文件会清理，任一目录失败则退出且不启动服务。空间校验按 `rsync --dry-run` 的增量传输量计算，系统缺少 `rsync` 时直接报错退出。
 - 模型目录可用 `MODEL_PATH_MOSS_TTS` / `MODEL_PATH_MOSS_LOCAL` / `MODEL_PATH_MING` / `MODEL_PATH_ZONOS` 覆盖；单模型可用 `CONFIG`，多模型用 `CONFIG_<KEY>`（`CONFIG_MOSS_TTS` 等）。
 - 运行时 `MOSS_TTS_AUDIO_TOKENIZER` 指向本地 MOSS-TTS-v1.5 codec 权重目录；`MOSS_TTS_LOCAL_AUDIO_TOKENIZER` 指向本地 MOSS-Audio-Tokenizer-v2 目录（均由脚本 export）。
-- moss_tts_local 非流式配置：`moss_tts_local_96gb_dp2.yaml`（>=90000 MiB，N=2 + weight_share + mps on + 256/256，Item #64 冠军默认；旧 `moss_tts_local_96gb_dp3.yaml` 已标 DEPRECATED 仅参考）、`moss_tts_local_prod.yaml`（>=80000 MiB 或显存未知回退）、`moss_tts_local_48gb.yaml`（>=46000 MiB，显式 mps off）、其余落到 `moss_tts_local_non_streaming.yaml`。
+- moss_tts_local 非流式配置：`moss_tts_local_96gb_dp2.yaml`（>=78000 MiB（80GB+，含 A100-80GB）或显存未知回退，N=2 + weight_share + mps on + 256/256，锁定默认；旧 `moss_tts_local_96gb_dp3.yaml` 已标 DEPRECATED 仅参考）、`moss_tts_local_prod.yaml`（仅显式 CONFIG / CONFIG_MOSS_LOCAL 覆盖，不再自动选中）、`moss_tts_local_48gb.yaml`（>=46000 MiB，显式 mps off）、其余落到 `moss_tts_local_non_streaming.yaml`。
 - 本地模型（moss_tts_local）已在 `tts_engine` 进程内接入 KV 容量准入账本、超卖控制器与 0.95 硬停；prod `max_running_requests=1024`（配套 `cuda_graph_max_bs=1024`），96GB 默认 dp2 `256/256`（Item #64 实测冠军），48GB 档暂留 8 并在 YAML 注明复测条件。
 - moss_tts_local vocoder `stream_slots` 默认保留上游 16（未改 32）；源码无硬限制但 decoder state pool 行数随 slots 线性增长，96GB vocoder 仅 0.04×96=3.84 GiB 预算，对齐 32 需先云端复测流式显存，详见 FORK_CHANGES.md。
 - sglang 0.5.19+ 已原生支持所需 flash-attn 路径，旧 Blackwell 兼容 workaround 不再需要

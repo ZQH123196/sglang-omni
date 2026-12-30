@@ -47,6 +47,9 @@ fi
 exit 1
 EOF
     chmod +x "$CASE/bin/uv" "$CASE/bin/pm2" "$CASE/bin/git" "$CASE/bin/nvidia-smi"
+    if [ "${TEST_NVIDIA_SMI_MISSING:-0}" = "1" ]; then
+        rm -f "$CASE/bin/nvidia-smi"
+    fi
 
     mkdir -p "$CASE/remote/OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5" \
         "$CASE/remote/OpenMOSS-Team/MOSS-Audio-Tokenizer-v2"
@@ -87,8 +90,8 @@ assert_selected_config() {
     actual_path="$(tail -n 1 "$CASE/pm2-config.log" 2>/dev/null || true)"
     [ "$actual_path" = "$expected_path" ] || fail "应选 $expected_yaml, 实际: ${actual_path:-<空>}\n脚本输出:\n$OUTPUT"
     case "$OUTPUT" in
-        *"$expected_yaml"*) ;;
-        *) fail "启动日志未打印选中的配置 $expected_yaml\n脚本输出:\n$OUTPUT" ;;
+        *"最终选用配置=$expected_path"*) ;;
+        *) fail "启动日志未打印最终选用的配置路径 $expected_path\n脚本输出:\n$OUTPUT" ;;
     esac
 }
 
@@ -129,6 +132,21 @@ test_config_override() {
     assert_selected_config "moss_tts_local_prod.yaml"
 }
 
+test_explicit_prod_override_on_80gb() {
+    new_case override_prod_on_80gb
+    TEST_VRAM_MIB="81920"
+    EXTRA_ENV=("CONFIG=examples/configs/moss_tts_local_prod.yaml")
+    run_moss_local_case
+    assert_selected_config "moss_tts_local_prod.yaml"
+}
+
+test_missing_nvidia_smi() {
+    TEST_NVIDIA_SMI_MISSING=1
+    new_case missing_nvidia_smi
+    run_moss_local_case
+    assert_selected_config "moss_tts_local_96gb_dp2.yaml"
+}
+
 run_case() {
     local case_name="$1"
     shift
@@ -148,14 +166,19 @@ fi
 
 run_case "pro6000_97887" test_vram_selection "pro6000_97887" 97887 moss_tts_local_96gb_dp2.yaml
 run_case "boundary_90000" test_vram_selection "boundary_90000" 90000 moss_tts_local_96gb_dp2.yaml
-run_case "boundary_89999" test_vram_selection "boundary_89999" 89999 moss_tts_local_prod.yaml
-run_case "h100_81559" test_vram_selection "h100_81559" 81559 moss_tts_local_prod.yaml
+run_case "boundary_89999" test_vram_selection "boundary_89999" 89999 moss_tts_local_96gb_dp2.yaml
+run_case "a100_81920" test_vram_selection "a100_81920" 81920 moss_tts_local_96gb_dp2.yaml
+run_case "h100_81559" test_vram_selection "h100_81559" 81559 moss_tts_local_96gb_dp2.yaml
+run_case "boundary_78000" test_vram_selection "boundary_78000" 78000 moss_tts_local_96gb_dp2.yaml
+run_case "boundary_77999" test_vram_selection "boundary_77999" 77999 moss_tts_local_48gb.yaml
 run_case "rtx3090_49152" test_vram_selection "rtx3090_49152" 49152 moss_tts_local_48gb.yaml
 run_case "rtx4090_24564" test_vram_selection "rtx4090_24564" 24564 moss_tts_local_non_streaming.yaml
-run_case "probe_failed_empty" test_vram_selection "probe_failed_empty" "" moss_tts_local_prod.yaml
+run_case "probe_failed_empty" test_vram_selection "probe_failed_empty" "" moss_tts_local_96gb_dp2.yaml
 run_case test_default_tts_models_is_moss_local
 run_case test_config_moss_local_override
 run_case test_config_override
+run_case test_explicit_prod_override_on_80gb
+run_case test_missing_nvidia_smi
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

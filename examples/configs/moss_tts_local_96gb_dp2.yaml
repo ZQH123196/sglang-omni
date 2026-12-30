@@ -1,5 +1,7 @@
-# MOSS-TTS Local 96GB 显存生产配置（RTX PRO 6000 Blackwell 96GB 等）
+# MOSS-TTS Local 80GB+ / 96GB 显存生产配置（A100-80GB、H100/H200 80GB、RTX PRO 6000 Blackwell 96GB 等）
 # 用法: sgl-omni serve --config examples/configs/moss_tts_local_96gb_dp2.yaml ...
+# start_tts.sh 对 >=78000 MiB（80GB+，含 A100-80GB 约 81920 MiB）与 96GB 档自动默认选中本配置；
+# 非生产实验需显式设置 CONFIG / CONFIG_MOSS_LOCAL 覆盖。
 # 形状：N=2 副本（仅复制 pipeline）+ weight_share=on + mps=on，vocoder_cuda_graph=false。
 # 实测依据（旧含准入 Item #64/Item #68 + 无准入 Item #73，2026-12-21，RTX PRO 6000 Blackwell 96GB / 97,887 MiB；
 # 旧含准入基线 sglang-omni @ b1d47004e、trans_app @ e43a7d1a；无准入为纯上游 d89c44619，生产逐段 max_new_tokens 520–1502）：

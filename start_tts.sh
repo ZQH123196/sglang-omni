@@ -6,7 +6,7 @@
 #   TTS_MODELS="moss_tts" bash start_tts.sh          # 可选: moss_tts / moss_local / ming / zonos
 #   TTS_MODELS="moss_local ming" bash start_tts.sh   # 多选时按顺序分配端口 8000, 8001, ...
 #   MyWorkDir=/root/autodl-tmp bash start_tts.sh     # 指定本地工作根目录（默认 = 脚本所在仓库的父目录）
-#   CONFIG=examples/configs/custom.yaml bash start_tts.sh  # 单模型覆盖配置；多选用 CONFIG_<KEY>
+#   CONFIG=examples/configs/custom.yaml bash start_tts.sh  # 显式覆盖配置（dev/test 非生产实验）；多选用 CONFIG_<KEY>
 #   SKIP_CODE_SYNC=1 bash start_tts.sh               # 跳过 git 同步（无卡阶段已对齐后的有卡快启）
 #   PREP_ONLY=1 bash start_tts.sh                    # 无卡前置准备：同步代码/模型、预热 uv、清理陈旧 MPS 后干净退出，不启动 pm2/推理
 #   SKIP_MODEL_SYNC_IF_MATCH=1 bash start_tts.sh     # 本地模型目录与上次同步清单匹配时跳过 rsync（默认关闭）
@@ -160,11 +160,11 @@ fi
 # --- 按显存选择默认配置（仅 moss_tts / moss_local 需要）---
 VRAM_MIB=""
 if [ "${PREP_ONLY:-0}" = "1" ]; then
-    echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（MOSS 配置按默认 prod 处理）"
+    echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（MOSS 配置按锁定默认 dp2 处理）"
 elif command -v nvidia-smi &> /dev/null; then
     VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
     if [ -z "$VRAM_MIB" ]; then
-        echo "未读取到 GPU 显存，MOSS 配置回退到 prod"
+        echo "未读取到 GPU 显存，MOSS 配置回退到锁定默认 dp2"
     else
         case "$VRAM_MIB" in
             ''|*[!0-9]*)
@@ -175,7 +175,7 @@ elif command -v nvidia-smi &> /dev/null; then
         echo "检测到 GPU 显存: ${VRAM_MIB} MiB"
     fi
 else
-    echo "未检测到 nvidia-smi，MOSS 配置回退到 prod"
+    echo "未检测到 nvidia-smi，MOSS 配置回退到锁定默认 dp2"
 fi
 
 model_app_name() {
@@ -234,10 +234,10 @@ model_config_path() {
             fi
             ;;
         moss_local)
-            if [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -ge 90000 ]; then
+            # 80GB+（含 A100-80GB 约 81920 MiB）与 96GB 档统一锁定 dp2，不再自动回退 prod；
+            # 非生产实验用 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖。
+            if [ -z "$VRAM_MIB" ] || [ "$VRAM_MIB" -ge 78000 ]; then
                 rel="examples/configs/moss_tts_local_96gb_dp2.yaml"
-            elif [ -z "$VRAM_MIB" ] || [ "$VRAM_MIB" -ge 80000 ]; then
-                rel="examples/configs/moss_tts_local_prod.yaml"
             elif [ "$VRAM_MIB" -ge 46000 ]; then
                 rel="examples/configs/moss_tts_local_48gb.yaml"
             else
@@ -301,7 +301,7 @@ log "本地工作根 MyWorkDir=$MyWorkDir; 本地模型根 LOCAL_MODEL_ROOT=$LOC
 for key in "${SELECTED_KEYS[@]}"; do
     rel="${SELECTED_MODEL_REL[$key]}"
     cfg=$(model_config_path "$key") || exit 1
-    log "  $key: 模型目录=$rel, 本地路径=$LOCAL_MODEL_ROOT/$rel, 配置=${cfg:-<内置默认>}"
+    log "  $key: 模型目录=$rel, 本地路径=$LOCAL_MODEL_ROOT/$rel, 最终选用配置=${cfg:-<内置默认>}"
 done
 
 if [ "${#MODEL_DIRS[@]}" -eq 0 ]; then
@@ -1192,7 +1192,7 @@ for index in "${!SELECTED_KEYS[@]}"; do
     export TTS_MODEL_PATH="$LOCAL_MODEL_ROOT/$rel"
     export TTS_PORT="$port"
     export CONFIG="$cfg"
-    log "启动 pm2 进程: $app_name (model=$key, port=$port, model_path=$TTS_MODEL_PATH, config=${cfg:-<内置默认>})"
+    log "启动 pm2 进程: $app_name (model=$key, port=$port, model_path=$TTS_MODEL_PATH, 最终选用配置=${cfg:-<内置默认>})"
     pm2 start ecosystem.config.cjs --update-env 9>&- || {
         log "pm2 未能拉起 $app_name"
         exit 1
