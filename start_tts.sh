@@ -15,6 +15,7 @@
 #   PM2_LOCK_FILE=/tmp/trans-deploy-pm2.lock bash start_tts.sh      # PM2 启动段文件锁路径
 #   PM2_LOCK_TIMEOUT_SECONDS=180 bash start_tts.sh                  # 等待 PM2 锁的超时秒数（默认 180）
 #   SGLANG_OMNI_MPS_STATE_ROOT=/tmp/sglang-omni-mps-root bash start_tts.sh  # MPS 状态根目录
+#   SPEAKER_SAMPLES_DIR=/data/speakers bash start_tts.sh             # 持久化音色目录（默认 ~/.cache/sglang-omni/speakers；未设置不注入）
 #   UV_SYNC_TIMEOUT_SECONDS=180 bash start_tts.sh                   # uv sync 超时秒数（默认 180）
 #   SGLANG_OMNI_KV_ADMISSION_TOKEN_USAGE_THRESHOLD=1.0 bash start_tts.sh  # KV 准入阈值覆盖/关闭（1.0/none/off 关闭；MOSS-TTS Local 默认 0.98）
 #   UV_CACHE_DIR=/path/to/uv-cache bash start_tts.sh                # 覆盖 uv 缓存目录（默认 $HOME/.cache/uv）
@@ -603,6 +604,15 @@ if [ -n "${SEEN_MODEL_KEYS[moss_local]:-}" ]; then
     export MOSS_TTS_LOCAL_AUDIO_TOKENIZER="$LOCAL_MODEL_ROOT/$LOCAL_TOKENIZER_REL"
 else
     unset MOSS_TTS_LOCAL_AUDIO_TOKENIZER
+fi
+if [ -n "${SPEAKER_SAMPLES_DIR:-}" ]; then
+    if ! mkdir -p "$SPEAKER_SAMPLES_DIR"; then
+        log "错误: 无法创建音色目录 SPEAKER_SAMPLES_DIR: $SPEAKER_SAMPLES_DIR"
+        exit 1
+    fi
+    export SPEAKER_SAMPLES_DIR
+else
+    unset SPEAKER_SAMPLES_DIR
 fi
 log "==> 模型来源: 本地盘 ($MODEL_ROOT_DIR; 使用路径: ${MODEL_DIRS[*]})"
 

@@ -65,6 +65,9 @@ EOF
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${PM2_CALL_LOG:?}"
 if [ "$1" = "start" ]; then
+    if [ -n "${PM2_ENV_LOG:-}" ]; then
+        printf 'SPEAKER_SAMPLES_DIR=%s\n' "${SPEAKER_SAMPLES_DIR-<unset>}" >> "$PM2_ENV_LOG"
+    fi
     printf '%s %s begin\n' "${TEST_RUN_ID:-run}" "$*" >> "${PM2_EVENT_LOG:?}"
     sleep "${STUB_PM2_START_SLEEP_SECONDS:-0}"
     printf '%s %s end\n' "${TEST_RUN_ID:-run}" "$*" >> "${PM2_EVENT_LOG:?}"
@@ -88,6 +91,7 @@ EOF
     TEST_LOCAL_MODEL_ROOT="$CASE/work/models"
     PM2_LOGS_MARKER=""
     PM2_LOGS_STOP_FILE=""
+    EXTRA_ENV=()
 }
 
 run_script() {
@@ -119,6 +123,9 @@ run_script() {
     )
     if [ -n "${UV_DEFAULT_INDEX:-}" ]; then
         env_args+=("UV_DEFAULT_INDEX=$UV_DEFAULT_INDEX")
+    fi
+    if [ "${#EXTRA_ENV[@]}" -gt 0 ]; then
+        env_args+=("${EXTRA_ENV[@]}")
     fi
     case "$run_mode" in
         normal)
@@ -364,6 +371,87 @@ test_uv_sync_honors_uv_default_index() {
     esac
 }
 
+test_speaker_samples_dir_set_is_created_and_forwarded() {
+    new_case speaker_samples_dir_set
+    local speaker_dir="$CASE/persist/speakers"
+    EXTRA_ENV=(
+        "SPEAKER_SAMPLES_DIR=$speaker_dir"
+        "PM2_ENV_LOG=$CASE/pm2-env.log"
+    )
+
+    run_script normal
+
+    assert_status 0
+    [ -d "$speaker_dir" ] || fail "设置 SPEAKER_SAMPLES_DIR 时脚本应先创建目录: $speaker_dir"
+    [ "$(cat "$CASE/pm2-env.log")" = "SPEAKER_SAMPLES_DIR=$speaker_dir" ] \
+        || fail "pm2 进程 env 未收到 SPEAKER_SAMPLES_DIR:\n$(cat "$CASE/pm2-env.log")"
+}
+
+test_speaker_samples_dir_unset_and_empty_are_not_injected() {
+    new_case speaker_samples_dir_unset
+    EXTRA_ENV=("PM2_ENV_LOG=$CASE/pm2-env-unset.log")
+
+    run_script normal
+
+    assert_status 0
+    [ "$(cat "$CASE/pm2-env-unset.log")" = "SPEAKER_SAMPLES_DIR=<unset>" ] \
+        || fail "未设置 SPEAKER_SAMPLES_DIR 时不应注入子进程 env:\n$(cat "$CASE/pm2-env-unset.log")"
+    [ ! -e "$CASE/home/.cache/sglang-omni/speakers" ] || fail "未设置时不应创建默认音色目录"
+
+    new_case speaker_samples_dir_empty
+    EXTRA_ENV=(
+        "SPEAKER_SAMPLES_DIR="
+        "PM2_ENV_LOG=$CASE/pm2-env-empty.log"
+    )
+
+    run_script normal
+
+    assert_status 0
+    [ "$(cat "$CASE/pm2-env-empty.log")" = "SPEAKER_SAMPLES_DIR=<unset>" ] \
+        || fail "SPEAKER_SAMPLES_DIR 为空时不应注入空值:\n$(cat "$CASE/pm2-env-empty.log")"
+    [ ! -e "$CASE/home/.cache/sglang-omni/speakers" ] || fail "空值时不应创建默认音色目录"
+}
+
+test_ecosystem_preserves_speaker_samples_dir_env() {
+    new_case ecosystem_speaker_samples_dir
+    cp "$REPO_DIR/ecosystem.config.cjs" "$CASE/repo/ecosystem.config.cjs"
+    if ! command -v node > /dev/null 2>&1; then
+        printf 'SKIP: node 不可用，跳过 ecosystem.config.cjs SPEAKER_SAMPLES_DIR env 白名单测试\n'
+        return 0
+    fi
+
+    local node_bin="$(command -v node)"
+    local unset_env empty_env set_env
+    unset_env="$(env -i PATH="$PATH" HOME="$CASE/home" TTS_REPO_DIR="$CASE/repo" TTS_MODEL_PATH=model "$node_bin" -e 'const c=require(process.argv[1]); process.stdout.write(JSON.stringify(c.apps[0].env));' "$CASE/repo/ecosystem.config.cjs" 2>&1)" \
+        || fail "ecosystem.config.cjs 未设置 env 时加载失败: $unset_env"
+    case "$unset_env" in
+        *SPEAKER_SAMPLES_DIR*)
+            fail "未设置 SPEAKER_SAMPLES_DIR 时不应注入: $unset_env"
+            ;;
+        *)
+            ;;
+    esac
+
+    empty_env="$(env -i PATH="$PATH" HOME="$CASE/home" TTS_REPO_DIR="$CASE/repo" TTS_MODEL_PATH=model SPEAKER_SAMPLES_DIR= "$node_bin" -e 'const c=require(process.argv[1]); process.stdout.write(JSON.stringify(c.apps[0].env));' "$CASE/repo/ecosystem.config.cjs" 2>&1)" \
+        || fail "ecosystem.config.cjs 空 SPEAKER_SAMPLES_DIR 时加载失败: $empty_env"
+    case "$empty_env" in
+        *SPEAKER_SAMPLES_DIR*)
+            fail "SPEAKER_SAMPLES_DIR 为空时不应注入: $empty_env"
+            ;;
+        *)
+            ;;
+    esac
+
+    set_env="$(env -i PATH="$PATH" HOME="$CASE/home" TTS_REPO_DIR="$CASE/repo" TTS_MODEL_PATH=model SPEAKER_SAMPLES_DIR=/persist/speakers "$node_bin" -e 'const c=require(process.argv[1]); process.stdout.write(JSON.stringify(c.apps[0].env));' "$CASE/repo/ecosystem.config.cjs" 2>&1)" \
+        || fail "ecosystem.config.cjs 设置 env 时加载失败: $set_env"
+    case "$set_env" in
+        *'"SPEAKER_SAMPLES_DIR":"/persist/speakers"'*) ;;
+        *)
+            fail "ecosystem.config.cjs 未透传 SPEAKER_SAMPLES_DIR: $set_env"
+            ;;
+    esac
+}
+
 test_ecosystem_preserves_kv_admission_env() {
     new_case ecosystem_kv_admission_env
     cp "$REPO_DIR/ecosystem.config.cjs" "$CASE/repo/ecosystem.config.cjs"
@@ -418,6 +506,9 @@ run_case test_uv_sync_timeout_fails_fast
 run_case test_uv_sync_failure_fails_fast
 run_case test_uv_sync_default_index_is_huaweicloud
 run_case test_uv_sync_honors_uv_default_index
+run_case test_speaker_samples_dir_set_is_created_and_forwarded
+run_case test_speaker_samples_dir_unset_and_empty_are_not_injected
+run_case test_ecosystem_preserves_speaker_samples_dir_env
 run_case test_ecosystem_preserves_kv_admission_env
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"

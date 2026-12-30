@@ -215,6 +215,9 @@ class MossTTSPipelineConfig(PipelineConfig):
 
     stages: list[StageConfig] = Field(default_factory=lambda: stages(colocated=True))
 
+    def requires_uploaded_voice_for_named_voice(self) -> bool:
+        return True
+
     def supports_uploaded_voice_references(self) -> bool:
         return True
 

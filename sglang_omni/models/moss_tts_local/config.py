@@ -221,6 +221,8 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
             and not self.audio_tokenizer_name_or_path.strip()
         ):
             raise ValueError("audio_tokenizer_name_or_path must not be empty")
+        else:
+            pass
         if self.ref_audio_cache_max_items < 1:
             raise ValueError(
                 "ref_audio_cache_max_items must be >= 1; got "
@@ -262,6 +264,9 @@ class MossTTSLocalPipelineConfig(PipelineConfig):
                 pass
         else:
             pass
+
+    def requires_uploaded_voice_for_named_voice(self) -> bool:
+        return True
 
     def supports_uploaded_voice_references(self) -> bool:
         return True

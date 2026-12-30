@@ -12,6 +12,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE, encode_wav
+from sglang_omni.models.moss_tts.config import MossTTSPipelineConfig
+from sglang_omni.models.moss_tts_local.config import MossTTSLocalPipelineConfig
 from sglang_omni.models.qwen3_tts.config import Qwen3TTSPipelineConfig
 from sglang_omni.scheduling.speaker_cache import SpeakerArtifactCache, SpeakerCacheKey
 from sglang_omni.serve import create_app
@@ -699,6 +701,157 @@ def test_speech_service_can_disable_uploaded_voice_resolution(
     assert isinstance(gen_req.metadata["tts_params"], dict)
     assert gen_req.metadata["tts_params"]["voice"] == "Vivian"
     assert "uploaded_voice_name" not in gen_req.metadata["tts_params"]
+
+
+@pytest.mark.parametrize(
+    "config_cls",
+    [MossTTSPipelineConfig, MossTTSLocalPipelineConfig],
+)
+def test_moss_unknown_named_voice_returns_400(
+    config_cls: type[MossTTSPipelineConfig] | type[MossTTSLocalPipelineConfig],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
+    config = config_cls(model_path="model")
+    client_impl = RecordingSpeechClient()
+    app = create_app(
+        client_impl,
+        model_name="tts",
+        requires_uploaded_voice_for_named_voice=(
+            config.requires_uploaded_voice_for_named_voice()
+        ),
+        supports_uploaded_voice_references=(
+            config.supports_uploaded_voice_references()
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/v1/audio/speech",
+        json={"model": "tts", "input": "hello", "voice": "MissingVoice"},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["param"] == "voice"
+    assert "Unknown voice" in error["message"]
+    assert client_impl.requests == []
+
+
+@pytest.mark.parametrize(
+    ("ref_text", "expected_ref_text"),
+    [
+        ("The narrator reference transcript.", "The narrator reference transcript."),
+        (None, None),
+    ],
+)
+def test_moss_uploaded_voice_resolves_with_or_without_ref_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ref_text: str | None,
+    expected_ref_text: str | None,
+) -> None:
+    monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
+    config = MossTTSLocalPipelineConfig(model_path="model")
+    client_impl = RecordingSpeechClient()
+    app = create_app(
+        client_impl,
+        model_name="tts",
+        requires_uploaded_voice_for_named_voice=(
+            config.requires_uploaded_voice_for_named_voice()
+        ),
+        supports_uploaded_voice_references=(
+            config.supports_uploaded_voice_references()
+        ),
+    )
+    upload_kwargs: dict[str, Any] = {}
+    if ref_text is not None:
+        upload_kwargs["ref_text"] = ref_text
+    else:
+        pass
+    app.state.speaker_sample_store.upload(
+        name="Anchor",
+        consent="consent",
+        audio_bytes=reference_wav(),
+        filename="anchor.wav",
+        content_type="audio/wav",
+        **upload_kwargs,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "tts", "input": "hello", "voice": "anchor"},
+        )
+
+    assert response.status_code == 200
+    generate_request = client_impl.requests[-1]
+    prompt = generate_request.prompt
+    assert isinstance(prompt, dict)
+    assert isinstance(prompt["references"], list)
+    reference = prompt["references"][0]
+    assert reference["uploaded_voice_name"] == "anchor"
+    assert reference.get("text") == expected_ref_text
+    tts_params = generate_request.metadata["tts_params"]
+    assert isinstance(tts_params, dict)
+    assert tts_params["ref_audio"].startswith("data:audio/wav;base64,")
+    assert tts_params.get("ref_text") == expected_ref_text
+
+
+@pytest.mark.parametrize(
+    ("payload", "expects_reference"),
+    [
+        ({"voice": "default"}, False),
+        ({"voice": ""}, False),
+        (
+            {
+                "voice": "MissingVoice",
+                "ref_audio": "data:audio/wav;base64,UklGRg==",
+            },
+            True,
+        ),
+        (
+            {
+                "voice": "MissingVoice",
+                "references": [{"data": "UklGRg==", "media_type": "audio/wav"}],
+            },
+            True,
+        ),
+    ],
+)
+def test_moss_strict_voice_validation_preserves_default_and_explicit_reference_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    expects_reference: bool,
+) -> None:
+    monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
+    config = MossTTSPipelineConfig(model_path="model")
+    client_impl = RecordingSpeechClient()
+    app = create_app(
+        client_impl,
+        model_name="tts",
+        requires_uploaded_voice_for_named_voice=(
+            config.requires_uploaded_voice_for_named_voice()
+        ),
+        supports_uploaded_voice_references=(
+            config.supports_uploaded_voice_references()
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/v1/audio/speech",
+        json={"model": "tts", "input": "hello", **payload},
+    )
+
+    assert response.status_code == 200
+    prompt = client_impl.requests[-1].prompt
+    if expects_reference:
+        assert isinstance(prompt, dict)
+        assert isinstance(prompt["references"], list)
+        assert len(prompt["references"]) == 1
+    else:
+        assert prompt == "hello"
 
 
 @pytest.mark.parametrize("required", [False, True])

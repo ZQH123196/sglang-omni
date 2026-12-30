@@ -19,7 +19,7 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 
-from sglang_omni.client.audio import encode_audio, encode_wav
+from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE, encode_audio, encode_wav
 from sglang_omni.comm.stage_io import extract_tensors, restore_tensors
 from sglang_omni.config import StageConfig
 from sglang_omni.config.manager import ConfigManager
@@ -62,6 +62,8 @@ from sglang_omni.scheduling.sglang_backend.server_args_builder import (
     build_sglang_server_args,
 )
 from sglang_omni.scheduling.stage_kv_budget import stage_kv_cache_budget
+from sglang_omni.serve.speech_service import SpeechRequestValidator
+from sglang_omni.serve.speech_voices import SpeakerSampleStore
 from sglang_omni.utils.audio_payload import audio_waveform_payload
 from sglang_omni.utils.port_claim import claim_tcp_port
 from tests.unit_test.pipeline.helpers import build_compiled_process_topology
@@ -461,6 +463,96 @@ def test_audio_tokenizer_resolves_sample_rate_fallbacks():
 # Registry / config
 
 
+def test_moss_tts_local_uploaded_voice_with_ref_text_prepares_continuation(
+    tmp_path: Path,
+) -> None:
+    sample_count = int(DEFAULT_SAMPLE_RATE * 1.2)
+    time_axis = np.arange(sample_count, dtype=np.float32) / DEFAULT_SAMPLE_RATE
+    audio = 0.2 * np.sin(2.0 * np.pi * 440.0 * time_axis)
+    store = SpeakerSampleStore(root_dir=tmp_path)
+    store.upload(
+        name="Anchor",
+        consent="consent",
+        audio_bytes=encode_wav(audio.astype(np.float32), DEFAULT_SAMPLE_RATE),
+        filename="anchor.wav",
+        content_type="audio/wav",
+        ref_text="reference transcript.",
+    )
+    validator = SpeechRequestValidator(
+        default_model="moss-tts-local",
+        requires_uploaded_voice_for_named_voice=True,
+        supports_uploaded_voice_references=True,
+        voice_store=store,
+    )
+    prepared = validator.parse_generation_request({"input": "hello", "voice": "anchor"})
+    generate_request = validator.build_generate_request(
+        prepared.request,
+        validate=False,
+        reference_descriptors=prepared.reference_descriptors,
+        uploaded_voice=prepared.uploaded_voice,
+    )
+    tts_params = generate_request.metadata["tts_params"]
+    assert isinstance(tts_params, dict)
+    assert tts_params["ref_audio"].startswith("data:audio/wav;base64,")
+    assert tts_params["ref_text"] == "reference transcript."
+    assert "mode" not in tts_params
+    payload = StagePayload(
+        request_id="req-uploaded-voice",
+        request=OmniRequest(
+            inputs=generate_request.prompt,
+            params={},
+            metadata=generate_request.metadata,
+        ),
+        data={},
+    )
+
+    class ContinuationRecordingProcessor:
+        def __init__(self) -> None:
+            self.requested_modes: list[str] = []
+            self.user_messages: list[dict[str, object]] = []
+
+        def build_user_message(self, **kwargs: object) -> dict[str, object]:
+            self.user_messages.append(kwargs)
+            return {"role": "user", **kwargs}
+
+        def build_assistant_message(
+            self, *, audio_codes_list: list[torch.Tensor]
+        ) -> dict[str, object]:
+            return {"role": "assistant", "audio_codes_list": audio_codes_list}
+
+        def __call__(
+            self, conversations: list[list[dict[str, object]]], mode: str
+        ) -> dict[str, torch.Tensor]:
+            del conversations
+            self.requested_modes.append(mode)
+            return {
+                "input_ids": torch.tensor(
+                    [[[1, 1024, 1024], [151644, 1024, 1024], [198, 1024, 1024]]],
+                    dtype=torch.long,
+                )
+            }
+
+    encoded_paths: list[str] = []
+
+    def encode(path: str) -> torch.Tensor:
+        encoded_paths.append(path)
+        return torch.tensor([[7, 8]], dtype=torch.long)
+
+    processor = ContinuationRecordingProcessor()
+    try:
+        set_moss_tts_local_preprocessing_context(
+            processor=processor,
+            reference_encoder=types.SimpleNamespace(encode=encode, close=lambda: None),
+        )
+        preprocess_moss_tts_local_payload(payload)
+    finally:
+        clear_moss_tts_local_preprocessing_context()
+
+    assert processor.requested_modes == ["continuation"]
+    assert processor.user_messages[0]["text"] == "reference transcript.hello"
+    assert encoded_paths[0].startswith("data:audio/wav;base64,")
+
+
 def test_registry_resolves_local_architecture():
     config_cls = PIPELINE_CONFIG_REGISTRY.get_config("MossTTSLocalModel")
     assert config_cls is MossTTSLocalPipelineConfig
@@ -469,7 +561,9 @@ def test_registry_resolves_local_architecture():
         MossTTSLocalColocatedPipelineConfig,
         MossTTSLocalSplitPipelineConfig,
     ):
-        assert variant_cls(model_path="dummy").max_speech_input_chars is None
+        variant = variant_cls(model_path="dummy")
+        assert variant.max_speech_input_chars is None
+        assert variant.requires_uploaded_voice_for_named_voice() is True
     # The Delay family keeps its own architecture.
     delay_cls = PIPELINE_CONFIG_REGISTRY.get_config("MossTTSDelayModel")
     assert delay_cls is not MossTTSLocalPipelineConfig
@@ -498,6 +592,7 @@ def test_pipeline_stage_wiring():
     assert preprocessing_kwargs["ref_audio_cache"] is True
     assert preprocessing_kwargs["ref_audio_cache_max_items"] == 8192
     assert stages["preprocessing"].gpu_memory_fraction == pytest.approx(0.15)
+    assert config.requires_uploaded_voice_for_named_voice() is True
     assert config.supports_uploaded_voice_references() is True
     assert stages["tts_engine"].process == "pipeline"
     assert stages["tts_engine"].gpu == 0

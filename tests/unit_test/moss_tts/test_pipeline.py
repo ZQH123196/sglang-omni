@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import torch
 
+from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE, encode_wav
 from sglang_omni.config.manager import ConfigManager
 from sglang_omni.config.placement import build_stage_placement_plan
 from sglang_omni.config.runtime import resolve_stage_factory_args
@@ -35,6 +36,8 @@ from sglang_omni.models.moss_tts.request_builders import (
 from sglang_omni.models.registry import PIPELINE_CONFIG_REGISTRY
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.scheduling.types import RequestOutput
+from sglang_omni.serve.speech_service import SpeechRequestValidator
+from sglang_omni.serve.speech_voices import SpeakerSampleStore
 from tests.unit_test.pipeline.helpers import build_compiled_process_topology
 
 
@@ -121,6 +124,7 @@ def test_moss_tts_config_and_registry_contracts() -> None:
         "pipeline",
         "vocoder",
     ]
+    assert config.requires_uploaded_voice_for_named_voice() is True
     assert config.supports_uploaded_voice_references() is True
     tts_engine = next(stage for stage in config.stages if stage.name == "tts_engine")
     vocoder = next(stage for stage in config.stages if stage.name == "vocoder")
@@ -146,6 +150,96 @@ def test_moss_tts_config_and_registry_contracts() -> None:
         "dtype": "float32",
         "compute_dtype": "bfloat16",
     }
+
+
+def test_moss_tts_uploaded_voice_with_ref_text_prepares_continuation(
+    tmp_path: Path,
+) -> None:
+    sample_count = int(DEFAULT_SAMPLE_RATE * 1.2)
+    time_axis = np.arange(sample_count, dtype=np.float32) / DEFAULT_SAMPLE_RATE
+    audio = 0.2 * np.sin(2.0 * np.pi * 440.0 * time_axis)
+    store = SpeakerSampleStore(root_dir=tmp_path)
+    store.upload(
+        name="Anchor",
+        consent="consent",
+        audio_bytes=encode_wav(audio.astype(np.float32), DEFAULT_SAMPLE_RATE),
+        filename="anchor.wav",
+        content_type="audio/wav",
+        ref_text="reference transcript.",
+    )
+    validator = SpeechRequestValidator(
+        default_model="moss-tts",
+        requires_uploaded_voice_for_named_voice=True,
+        supports_uploaded_voice_references=True,
+        voice_store=store,
+    )
+    prepared = validator.parse_generation_request({"input": "hello", "voice": "anchor"})
+    generate_request = validator.build_generate_request(
+        prepared.request,
+        validate=False,
+        reference_descriptors=prepared.reference_descriptors,
+        uploaded_voice=prepared.uploaded_voice,
+    )
+    tts_params = generate_request.metadata["tts_params"]
+    assert isinstance(tts_params, dict)
+    assert tts_params["ref_audio"].startswith("data:audio/wav;base64,")
+    assert tts_params["ref_text"] == "reference transcript."
+    assert "mode" not in tts_params
+    payload = StagePayload(
+        request_id="req-uploaded-voice",
+        request=OmniRequest(
+            inputs=generate_request.prompt,
+            params={},
+            metadata=generate_request.metadata,
+        ),
+        data={},
+    )
+
+    class ContinuationRecordingProcessor:
+        def __init__(self) -> None:
+            self.requested_modes: list[str] = []
+            self.user_messages: list[dict[str, object]] = []
+
+        def build_user_message(self, **kwargs: object) -> dict[str, object]:
+            self.user_messages.append(kwargs)
+            return {"role": "user", **kwargs}
+
+        def build_assistant_message(
+            self, *, audio_codes_list: list[torch.Tensor]
+        ) -> dict[str, object]:
+            return {"role": "assistant", "audio_codes_list": audio_codes_list}
+
+        def __call__(
+            self, conversations: list[list[dict[str, object]]], mode: str
+        ) -> dict[str, torch.Tensor]:
+            del conversations
+            self.requested_modes.append(mode)
+            return {
+                "input_ids": torch.tensor(
+                    [[[1, 1024, 1024], [151644, 1024, 1024], [198, 1024, 1024]]],
+                    dtype=torch.long,
+                )
+            }
+
+    encoded_paths: list[str] = []
+
+    def encode(path: str) -> torch.Tensor:
+        encoded_paths.append(path)
+        return torch.tensor([[7, 8]], dtype=torch.long)
+
+    processor = ContinuationRecordingProcessor()
+    try:
+        set_moss_tts_preprocessing_context(
+            processor=processor,
+            reference_encoder=types.SimpleNamespace(encode=encode),
+        )
+        preprocess_moss_tts_payload(payload)
+    finally:
+        clear_moss_tts_preprocessing_context()
+
+    assert processor.requested_modes == ["continuation"]
+    assert processor.user_messages[0]["text"] == "reference transcript.hello"
+    assert encoded_paths[0].startswith("data:audio/wav;base64,")
 
 
 def test_moss_tts_codec_runtime_overrides_take_precedence() -> None:
