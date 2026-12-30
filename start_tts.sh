@@ -7,6 +7,7 @@
 #   TTS_MODELS="moss_local ming" bash start_tts.sh   # 多选时按顺序分配端口 8000, 8001, ...
 #   MyWorkDir=/root/autodl-tmp bash start_tts.sh     # 指定本地工作根目录（默认 = 脚本所在仓库的父目录）
 #   CONFIG=examples/configs/custom.yaml bash start_tts.sh  # 显式覆盖配置（dev/test 非生产实验）；多选用 CONFIG_<KEY>
+#   DEPLOY_ENV=dev bash start_tts.sh                 # 显式启用 dev 单卡混跑 TTS+FA 低显存预留 YAML；缺省不触发、80GB+ 仍锁定 dp2
 #   SKIP_CODE_SYNC=1 bash start_tts.sh               # 跳过 git 同步（无卡阶段已对齐后的有卡快启）
 #   PREP_ONLY=1 bash start_tts.sh                    # 无卡前置准备：同步代码/模型、预热 uv、清理陈旧 MPS 后干净退出，不启动 pm2/推理
 #   SKIP_MODEL_SYNC_IF_MATCH=1 bash start_tts.sh     # 本地模型目录与上次同步清单匹配时跳过 rsync（默认关闭）
@@ -160,7 +161,11 @@ fi
 # --- 按显存选择默认配置（仅 moss_tts / moss_local 需要）---
 VRAM_MIB=""
 if [ "${PREP_ONLY:-0}" = "1" ]; then
-    echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（MOSS 配置按锁定默认 dp2 处理）"
+    if [ "${DEPLOY_ENV:-}" = "dev" ]; then
+        echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（DEPLOY_ENV=dev 下 MOSS 配置按 40GB dev 档处理）"
+    else
+        echo "PREP_ONLY=1 无卡前置准备模式: 跳过 GPU 显存探测（MOSS 配置按锁定默认 dp2 处理）"
+    fi
 elif command -v nvidia-smi &> /dev/null; then
     VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
     if [ -z "$VRAM_MIB" ]; then
@@ -234,9 +239,19 @@ model_config_path() {
             fi
             ;;
         moss_local)
-            # 80GB+（含 A100-80GB 约 81920 MiB）与 96GB 档统一锁定 dp2，不再自动回退 prod；
-            # 非生产实验用 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖。
-            if [ -z "$VRAM_MIB" ] || [ "$VRAM_MIB" -ge 78000 ]; then
+            # 仅显式 DEPLOY_ENV=dev 时启用 dev 单卡混跑 TTS+FA 配置；缺省完全保持下方生产分档不变。
+            if [ "${DEPLOY_ENV:-}" = "dev" ]; then
+                if [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -ge 46000 ]; then
+                    rel="examples/configs/moss_tts_local_48gb_dev_colocated.yaml"
+                elif [ -z "$VRAM_MIB" ] || [ "$VRAM_MIB" -ge 38000 ]; then
+                    rel="examples/configs/moss_tts_local_40gb_dev_colocated.yaml"
+                else
+                    log "警告: DEPLOY_ENV=dev 但显存 ${VRAM_MIB} MiB 低于 38000 MiB，回退 moss_tts_local_non_streaming.yaml（无 FA 显存预留）" >&2
+                    rel="examples/configs/moss_tts_local_non_streaming.yaml"
+                fi
+            elif [ -z "$VRAM_MIB" ] || [ "$VRAM_MIB" -ge 78000 ]; then
+                # 80GB+（含 A100-80GB 约 81920 MiB）与 96GB 档统一锁定 dp2，不再自动回退 prod；
+                # 非生产实验用 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖。
                 rel="examples/configs/moss_tts_local_96gb_dp2.yaml"
             elif [ "$VRAM_MIB" -ge 46000 ]; then
                 rel="examples/configs/moss_tts_local_48gb.yaml"

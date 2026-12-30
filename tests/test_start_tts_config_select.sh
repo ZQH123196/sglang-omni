@@ -103,6 +103,43 @@ test_vram_selection() {
     assert_selected_config "$expected"
 }
 
+test_deploy_env_dev_selection() {
+    local case_name="$1" vram="$2" expected="$3"
+    new_case "$case_name"
+    TEST_VRAM_MIB="$vram"
+    EXTRA_ENV=("DEPLOY_ENV=dev")
+    run_moss_local_case
+    assert_selected_config "$expected"
+}
+
+test_deploy_env_non_dev_keeps_default() {
+    new_case deploy_env_non_dev_keeps_default
+    TEST_VRAM_MIB="81920"
+    EXTRA_ENV=("DEPLOY_ENV=test")
+    run_moss_local_case
+    assert_selected_config "moss_tts_local_96gb_dp2.yaml"
+}
+
+test_deploy_env_dev_below_min_vram_falls_back_with_warning() {
+    new_case deploy_env_dev_below_min_vram
+    TEST_VRAM_MIB="24564"
+    EXTRA_ENV=("DEPLOY_ENV=dev")
+    run_moss_local_case
+    assert_selected_config "moss_tts_local_non_streaming.yaml"
+    case "$OUTPUT" in
+        *"回退 moss_tts_local_non_streaming.yaml"*) ;;
+        *) fail "DEPLOY_ENV=dev 小显存回退应打印警告\n脚本输出:\n$OUTPUT" ;;
+    esac
+}
+
+test_deploy_env_dev_respects_config_override() {
+    new_case deploy_env_dev_respects_config_override
+    TEST_VRAM_MIB="49152"
+    EXTRA_ENV=("DEPLOY_ENV=dev" "CONFIG=examples/configs/moss_tts_local_48gb.yaml")
+    run_moss_local_case
+    assert_selected_config "moss_tts_local_48gb.yaml"
+}
+
 test_default_tts_models_is_moss_local() {
     new_case default_tts_models
     TEST_VRAM_MIB="97887"
@@ -172,6 +209,7 @@ run_case "h100_81559" test_vram_selection "h100_81559" 81559 moss_tts_local_96gb
 run_case "boundary_78000" test_vram_selection "boundary_78000" 78000 moss_tts_local_96gb_dp2.yaml
 run_case "boundary_77999" test_vram_selection "boundary_77999" 77999 moss_tts_local_48gb.yaml
 run_case "rtx3090_49152" test_vram_selection "rtx3090_49152" 49152 moss_tts_local_48gb.yaml
+run_case "colab_a100_40960_default_not_dev" test_vram_selection "colab_a100_40960_default_not_dev" 40960 moss_tts_local_non_streaming.yaml
 run_case "rtx4090_24564" test_vram_selection "rtx4090_24564" 24564 moss_tts_local_non_streaming.yaml
 run_case "probe_failed_empty" test_vram_selection "probe_failed_empty" "" moss_tts_local_96gb_dp2.yaml
 run_case test_default_tts_models_is_moss_local
@@ -179,6 +217,17 @@ run_case test_config_moss_local_override
 run_case test_config_override
 run_case test_explicit_prod_override_on_80gb
 run_case test_missing_nvidia_smi
+run_case "deploy_env_dev_below_38gb" test_deploy_env_dev_selection "deploy_env_dev_below_38gb" 37999 moss_tts_local_non_streaming.yaml
+run_case "deploy_env_dev_38000" test_deploy_env_dev_selection "deploy_env_dev_38000" 38000 moss_tts_local_40gb_dev_colocated.yaml
+run_case "deploy_env_dev_40gb" test_deploy_env_dev_selection "deploy_env_dev_40gb" 40960 moss_tts_local_40gb_dev_colocated.yaml
+run_case "deploy_env_dev_45999" test_deploy_env_dev_selection "deploy_env_dev_45999" 45999 moss_tts_local_40gb_dev_colocated.yaml
+run_case "deploy_env_dev_46000" test_deploy_env_dev_selection "deploy_env_dev_46000" 46000 moss_tts_local_48gb_dev_colocated.yaml
+run_case "deploy_env_dev_48gb" test_deploy_env_dev_selection "deploy_env_dev_48gb" 49152 moss_tts_local_48gb_dev_colocated.yaml
+run_case "deploy_env_dev_80gb_conservative_48gb" test_deploy_env_dev_selection "deploy_env_dev_80gb_conservative_48gb" 81920 moss_tts_local_48gb_dev_colocated.yaml
+run_case "deploy_env_dev_unknown_vram" test_deploy_env_dev_selection "deploy_env_dev_unknown_vram" "" moss_tts_local_40gb_dev_colocated.yaml
+run_case test_deploy_env_dev_below_min_vram_falls_back_with_warning
+run_case test_deploy_env_dev_respects_config_override
+run_case test_deploy_env_non_dev_keeps_default
 
 printf '\n结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

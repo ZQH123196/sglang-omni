@@ -1,0 +1,37 @@
+# 仅限 dev 单卡混跑开发验证（AutoDL 48GB + 100G 盘单机同卡 TTS + FA）；严禁用于 test 拟真压测或 prod 生产。
+# 用法: CONFIG=examples/configs/moss_tts_local_48gb_dev_colocated.yaml bash start_tts.sh
+#       或显式 DEPLOY_ENV=dev（>=46000 MiB 档，含 80GB+ 显存上的保守选择；缺省生产路径绝不自动选中本文件）。
+# 形状: 单副本、单卡三阶段布局（preprocessing / tts_engine / vocoder 各自进程，gpu=0）；
+#       mps: 'off' 不引入 MPS daemon 与残留 state 锁；vocoder_cuda_graph: false 关闭声码器图捕获；
+#       max_running_requests=8 适中并发，给同卡 alignServer 让出显存。
+# 三阶段显存占比核算（依据 sglang_omni/models/moss_tts_local/config.py）:
+#   上游 colocated 默认占比为 preprocessing 0.15 + tts_engine 0.67 + vocoder 0.18 = 1.00，
+#   会占满 48GB 卡且不给 alignServer 留余量；本文件显式覆盖三阶段占比：
+#   preprocessing 0.08 + tts_engine 0.55 + vocoder 0.08 = 0.71（placement 上限 1.0）。
+#   tts_engine.engine.mem_fraction_static 留空，由 colocated 布局按该阶段占比 0.55 注入（26.4 GiB）。
+#   按 48GB（49152 MiB = 48 GiB）核算：
+#     三阶段预算上限 = 0.71 × 48 = 34.08 GiB
+#       preprocessing 0.08 × 48 = 3.84 GiB（与 96GB dp2 同档预算，旧 96GB 配置注释约 2.5-3.0 GiB）
+#       tts_engine    0.55 × 48 = 26.4 GiB（权重约 8.44 GiB + KV 池/激活/图捕获）
+#       vocoder       0.08 × 48 = 3.84 GiB（vocoder_cuda_graph=false 实测约 2.9 GiB）
+#     alignServer 实测约 4.8 GiB；34.08 + 4.8 = 38.88 GiB ≤ 48 GiB，
+#     剩余 48 - 38.88 = 9.12 GiB（≥ 8 GiB，落在 8-10 GiB 预留区间）留作 FA 与系统开销余量。
+#   规格红线：tts_engine.gpu_memory_fraction 0.55 ≤ 0.72（spec 48GB 档上限）。
+config_cls: MossTTSLocalPipelineConfig
+model_path: OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5
+mps: 'off'
+vocoder_cuda_graph: false
+
+stages:
+  preprocessing:
+    gpu: 0
+    gpu_memory_fraction: 0.08
+  tts_engine:
+    gpu: 0
+    gpu_memory_fraction: 0.55
+    engine:
+      max_running_requests: 8
+      max_prefill_tokens: 8192
+  vocoder:
+    gpu: 0
+    gpu_memory_fraction: 0.08

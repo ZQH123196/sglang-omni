@@ -22,6 +22,7 @@ from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseCo
 from sglang_omni.client.audio import encode_audio, encode_wav
 from sglang_omni.comm.stage_io import extract_tensors, restore_tensors
 from sglang_omni.config import StageConfig
+from sglang_omni.config.manager import ConfigManager
 from sglang_omni.config.placement import build_stage_placement_plan
 from sglang_omni.model_runner.prefill_inputs import (
     OmniPrefillInputs,
@@ -1401,6 +1402,46 @@ def test_moss_local_production_configs_expected_row_caps() -> None:
         ]
         == 0.98
     )
+
+
+def test_moss_local_dev_colocated_configs_reserve_fa_headroom() -> None:
+    configs_dir = Path(__file__).resolve().parents[3] / "examples" / "configs"
+    align_server_gib = 4.8
+    min_fa_headroom_gib = 8.0
+    for (
+        config_name,
+        gpu_gib,
+        expected_running_cap,
+        max_engine_fraction,
+    ) in (
+        ("moss_tts_local_40gb_dev_colocated.yaml", 40.0, 4, 0.65),
+        ("moss_tts_local_48gb_dev_colocated.yaml", 48.0, 8, 0.72),
+    ):
+        config = ConfigManager.from_file(str(configs_dir / config_name)).config
+        assert type(config) is MossTTSLocalPipelineConfig
+        assert config.mps == "off"
+        assert config.vocoder_cuda_graph is False
+        stages = {stage.name: stage for stage in config.stages}
+        assert set(stages) == {"preprocessing", "tts_engine", "vocoder"}
+        assert all(stage.gpu == 0 for stage in stages.values())
+        preprocessing_fraction = stages["preprocessing"].gpu_memory_fraction
+        engine_fraction = stages["tts_engine"].gpu_memory_fraction
+        vocoder_fraction = stages["vocoder"].gpu_memory_fraction
+        assert preprocessing_fraction is not None
+        assert engine_fraction is not None
+        assert vocoder_fraction is not None
+        assert engine_fraction <= max_engine_fraction
+        total_fraction = preprocessing_fraction + engine_fraction + vocoder_fraction
+        placement = build_stage_placement_plan(config)
+        assert placement.gpus[0].total_gpu_memory_fraction == pytest.approx(
+            total_fraction
+        )
+        engine = stages["tts_engine"].engine
+        assert engine is not None
+        assert engine.max_running_requests == expected_running_cap
+        assert engine.mem_fraction_static is None
+        fa_headroom_gib = gpu_gib - total_fraction * gpu_gib - align_server_gib
+        assert fa_headroom_gib >= min_fa_headroom_gib
 
 
 def test_prepared_request_survives_stage_transport() -> None:
