@@ -129,6 +129,20 @@ class MossTTSLocalSGLangModel(torch.nn.Module):
         """Assign (or return the existing) decode-state pool row for rid."""
         return self.state_pool.acquire_row(rid)
 
+    def decode_input_embeds(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Look up decode row ids in the staged decode-input embedding table.
+
+        A captured decode CUDA graph pads input_ids beyond the live batch size,
+        and the padded tail can retain a stale prefill cache-key hash from the
+        shared input buffer. Map out-of-range ids onto the valid row 0 so the
+        in-graph index_select stays in bounds; padded outputs are discarded.
+        """
+        table = self.decode_input_embedding
+        num_rows = int(table.weight.shape[0])
+        valid = (input_ids >= 0) & (input_ids < num_rows)
+        safe_ids = torch.where(valid, input_ids, torch.zeros_like(input_ids))
+        return table(safe_ids)
+
     def release_row(self, rid: str) -> None:
         """Return rid's pool row to the free list. No-op if unheld."""
         self.state_pool.release_row(rid)
@@ -290,7 +304,7 @@ class MossTTSLocalSGLangModel(torch.nn.Module):
                 and bool(forward_mode.is_decode())
             )
             if is_decode:
-                input_embeds = self.decode_input_embedding(input_ids)
+                input_embeds = self.decode_input_embeds(input_ids)
             elif self.pp_group.is_first_rank:
                 input_embeds = self.prepare_multi_modal_inputs(input_ids)
             else:

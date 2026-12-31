@@ -804,7 +804,7 @@ def install_fake_moss_ar_factory(
         return server_args
 
     class FakeModelRunner:
-        model = object()
+        model = types.SimpleNamespace(reset_request=lambda rid: None)
 
     model_worker = types.SimpleNamespace(
         model_runner=FakeModelRunner(),
@@ -1147,6 +1147,31 @@ def test_colocated_moss_ar_abort_callback_requires_model(monkeypatch):
     assert reset_calls == ["req-1"]
 
 
+def test_colocated_moss_ar_request_finished_callback_requires_model():
+    from sglang_omni.models.moss_tts_local.engine_builder import (
+        MossTtsLocalEngineBuilder,
+    )
+
+    builder = MossTtsLocalEngineBuilder(
+        enable_async_decode=False,
+        async_decode_min_batch_size=2,
+        total_gpu_memory_fraction=None,
+        codec_mem_reserve=0.05,
+        kv_admission_token_usage_threshold=None,
+    )
+
+    with pytest.raises(AssertionError):
+        builder.make_request_finished_callback()
+
+    reset_calls: list[str] = []
+    builder.model = types.SimpleNamespace(reset_request=reset_calls.append)
+    finished_callback = builder.make_request_finished_callback()
+    builder.model = None
+    finished_callback("req-1")
+
+    assert reset_calls == ["req-1"]
+
+
 def test_colocated_moss_ar_factory_accepts_explicit_effective_budget():
     pytest.importorskip("PIL")
 
@@ -1476,7 +1501,7 @@ def test_moss_local_production_configs_expected_row_caps() -> None:
     for name, expected_cap in (
         ("moss_tts_local_prod.yaml", 1024),
         ("moss_tts_local_96gb_dp3.yaml", 1024),
-        ("moss_tts_local_96gb_dp2.yaml", 256),
+        ("moss_tts_local_96gb_dp2.yaml", 1024),
     ):
         config = yaml.safe_load((configs_dir / name).read_text(encoding="utf-8"))
         engine = config["stages"]["tts_engine"]["engine"]

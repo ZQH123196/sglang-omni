@@ -167,6 +167,11 @@ class MossTTSLocalModelRunner(ModelRunner):
     def on_request_finished(self, request_id: str, req_data: ARRequestData) -> None:
         self.flush_stream_rows(request_id, req_data, force=True)
 
+    def on_request_retracted(self, request_id: str) -> None:
+        # A retracted request is requeued as a waiter and holds no scheduler row
+        # until it is prefilled again, so free its decode-state row immediately.
+        self.model.reset_request(request_id)
+
     def custom_prefill_forward(
         self,
         forward_batch: ForwardBatch | None,
@@ -282,9 +287,14 @@ class MossTTSLocalModelRunner(ModelRunner):
                 pass
             generation_steps = int(data.generation_steps)
             data.sampling_steps = generation_steps
-            pool.reset_for_refill(sched_req.request_id, generation_steps)
+            rid = sched_req.request_id
+            if pool.row_for(rid) is None:
+                pool.acquire_row(rid)
+            else:
+                pass
+            pool.reset_for_refill(rid, generation_steps)
             if data.output_rows:
-                pool.rebuild_audio_history(sched_req.request_id, data.output_rows)
+                pool.rebuild_audio_history(rid, data.output_rows)
             else:
                 pass
             current_rows = rows[prefix_len : prefix_len + req_len]

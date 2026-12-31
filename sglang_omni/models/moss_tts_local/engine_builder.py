@@ -247,6 +247,10 @@ class MossTtsLocalEngineBuilder(TtsEngineBuilder[MossTTSLocalSGLangRequestData])
 
         return abort_request
 
+    def make_request_finished_callback(self) -> Callable[[str], None]:
+        assert self.model is not None
+        return self.model.reset_request
+
     def extra_scheduler_kwargs(self) -> SchedulerExtras[MossTTSLocalSGLangRequestData]:
         return {
             "enable_async_decode": self.enable_async_decode,

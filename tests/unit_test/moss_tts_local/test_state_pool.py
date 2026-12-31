@@ -1209,3 +1209,168 @@ def test_result_adapter_releases_row_after_empty_generation():
         result_adapter(data)
 
     assert reset_calls == ["rid"]
+
+
+def test_decode_input_embeds_sanitizes_padded_and_stale_ids():
+    """Decode CUDA graph padding can carry an out-of-range shared-buffer row id;
+    the decode embedding lookup must stay in bounds and keep live rows intact."""
+    from sglang_omni.models.moss_tts_local.sglang_model import MossTTSLocalSGLangModel
+
+    embedding = torch.nn.Embedding(4, 3)
+    with torch.no_grad():
+        embedding.weight.copy_(torch.arange(12, dtype=torch.float32).reshape(4, 3))
+    stale_hash = 0x7FFFFFFFFFFFFFFF
+    input_ids = torch.tensor([0, 3, 4, stale_hash, -7], dtype=torch.long)
+    fake_self = SimpleNamespace(decode_input_embedding=embedding)
+
+    embeds = MossTTSLocalSGLangModel.decode_input_embeds(fake_self, input_ids)
+
+    expected = torch.stack(
+        [
+            embedding.weight[0],
+            embedding.weight[3],
+            embedding.weight[0],
+            embedding.weight[0],
+            embedding.weight[0],
+        ]
+    )
+    assert torch.equal(embeds, expected)
+
+    class _DecodeMode:
+        def is_decode(self):
+            return True
+
+        def is_extend(self):
+            return False
+
+    captured = {}
+
+    def fake_backbone(**kwargs):
+        captured["input_embeds"] = kwargs["input_embeds"]
+        return kwargs["input_embeds"]
+
+    forward_self = SimpleNamespace(
+        decode_input_embedding=embedding,
+        pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=False),
+        model=fake_backbone,
+    )
+    forward_self.decode_input_embeds = lambda ids: (
+        MossTTSLocalSGLangModel.decode_input_embeds(forward_self, ids)
+    )
+    out = MossTTSLocalSGLangModel.forward(
+        forward_self,
+        input_ids,
+        positions=torch.arange(int(input_ids.numel()), dtype=torch.long),
+        forward_batch=SimpleNamespace(forward_mode=_DecodeMode()),
+        input_embeds=None,
+    )
+    assert torch.equal(captured["input_embeds"], expected)
+    assert torch.equal(out, expected)
+
+
+def test_retract_releases_row_recycles_and_reprefill_restores_state():
+    model = make_model(max_running_requests=1)
+    model.hidden_size = HIDDEN
+    model.dtype = torch.bfloat16
+    model.prepare_multi_modal_inputs = lambda rows: torch.zeros(
+        (rows.shape[0], HIDDEN), dtype=torch.bfloat16
+    )
+    pool = MossTTSLocalDecodeStatePool(model)
+    model.state_pool = pool
+    model.reset_request = pool.release_row
+
+    row = pool.acquire_row("a")
+    pool.ensure_params(row, "a", make_params(seed=1))
+    pool.commit_generation_step("a", 3)
+    pool.feedback_embeds[row].fill_(5.0)
+    pool.audio_token_presence[row, 0, 99] = True
+    with pytest.raises(RuntimeError, match="exhausted"):
+        pool.acquire_row("b")
+
+    runner = object.__new__(MossTTSLocalModelRunner)
+    runner.model = model
+    runner.on_request_retracted("a")
+    assert pool.row_for("a") is None
+    runner.on_request_retracted("ghost")  # idempotent no-op
+
+    # The retracted waiter gave its row back, so a new request can use it.
+    row_b = pool.acquire_row("b")
+    assert row_b == row
+    pool.release_row("b")
+
+    width = 13
+    prompt_rows = torch.zeros((2, width), dtype=torch.long)
+    generated = []
+    for token in (4, 5, 6):
+        row_t = torch.zeros(width, dtype=torch.long)
+        row_t[1:] = token
+        generated.append(row_t)
+    data = SimpleNamespace(
+        req=SimpleNamespace(extend_len=5, prefix_len=0, rid="a"),
+        prompt_rows=prompt_rows,
+        output_rows=generated,
+        generation_steps=3,
+        sampling_steps=42,
+    )
+    sched_req = SimpleNamespace(request_id="a", data=data)
+    forward_batch = SimpleNamespace(input_ids=torch.zeros(5, dtype=torch.long))
+
+    runner.build_prefill_input_embeds(forward_batch, [sched_req])
+
+    row_a = pool.row_for("a")
+    assert row_a is not None
+    assert data.sampling_steps == 3
+    assert int(pool.generation_steps[row_a]) == 3
+    assert int(pool.sampling_steps[row_a]) == 3
+    assert torch.all(pool.feedback_embeds[row_a] == 0)
+    assert not bool(pool.audio_token_presence[row_a, 0, 99])
+    for token in (4, 5, 6):
+        assert bool(pool.audio_token_presence[row_a, 0, token])
+    pool.ensure_params(row_a, "a", make_params(seed=2))
+    assert int(pool.seeds[row_a]) == 2
+
+
+def test_front_prefill_acquires_row_once_for_first_prefill():
+    model = make_model(max_running_requests=1)
+    model.hidden_size = HIDDEN
+    model.dtype = torch.bfloat16
+    model.prepare_multi_modal_inputs = lambda rows: torch.zeros(
+        (rows.shape[0], HIDDEN), dtype=torch.bfloat16
+    )
+    pool = MossTTSLocalDecodeStatePool(model)
+    model.state_pool = pool
+    data = SimpleNamespace(
+        req=SimpleNamespace(extend_len=2, prefix_len=0, rid="fresh"),
+        prompt_rows=torch.zeros((2, 13), dtype=torch.long),
+        output_rows=[],
+        generation_steps=0,
+    )
+    sched_req = SimpleNamespace(request_id="fresh", data=data)
+    runner = object.__new__(MossTTSLocalModelRunner)
+    runner.model = model
+    forward_batch = SimpleNamespace(input_ids=torch.zeros(2, dtype=torch.long))
+
+    runner.build_prefill_input_embeds(forward_batch, [sched_req])
+
+    row = pool.row_for("fresh")
+    assert row is not None
+    # Post-prefill collection reuses the same row rather than needing an extra slot.
+    _, pool_rows, _ = pool.prepare_active_rows(
+        [SimpleNamespace(request_id="fresh", data=make_params())]
+    )
+    assert pool_rows == [row]
+    with pytest.raises(RuntimeError, match="exhausted"):
+        pool.acquire_row("second")
+
+
+def test_pool_capacity_covers_1024_running_requests():
+    model = make_model(max_running_requests=1024)
+    pool = MossTTSLocalDecodeStatePool(model)
+    assert pool.num_rows == 1025
+    assert pool.padding_row == 1024
+    acquired = {pool.acquire_row(f"r{i}") for i in range(1024)}
+    assert acquired == set(range(1024))
+    with pytest.raises(
+        RuntimeError, match=r"decode-state pool exhausted \(1024 rows, all held\)"
+    ):
+        pool.acquire_row("overflow")
