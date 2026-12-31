@@ -3,6 +3,10 @@ project: sglang-omni
 ownerBot: trans_app 负责人
 description: MOSS-TTS Local 推理引擎（TTS 核心算力节点）
 
+# 指标标签口径：核心 sglang_deploy_* 指标带 dp_rank、replica、stage_replica 三个标签，
+# 其中 stage_replica 是进程副本序号（dp2 为 0/1，单副本缺省 0），用于区分同端口的多副本 stage；
+# 原有 dp_rank/replica 保留不变。GPU 指标是主机级采样，仅带 dp_rank/replica/gpu_index，不附加 stage_replica。
+
 scrape:
   - service: sglang-omni
     # 云端实例经 deploydeck 隧道只读透出；本地服务直接写 127.0.0.1:<port>/metrics
@@ -16,9 +20,10 @@ logs:
     format: text_or_jsonl
 
 # 本项目自声明最重要的核心指标（供 obs status 摘要与 Agent 快速巡检直读）
+# 查询不显式分组时天然按全部 stage_replica 聚合；需要看单副本时按 stage_replica 过滤/分组。
 keyMetrics:
   - name: sglang_deploy_kv_token_usage_ratio
-    label: 单副本 KV 占用率
+    label: 分副本 KV 占用率（按 stage_replica 区分）
   - name: sglang_deploy_running_requests
     label: 服务端运行中请求数
   - name: sglang_deploy_queue_requests
@@ -31,6 +36,7 @@ keyMetrics:
     label: decode-state 池占用
 
 # 本项目自维护的告警红线（直接对齐 docs/deploy/record-standard.md）
+# 下列表达式继续使用全局 avg/max/sum 聚合，不绑定具体标签集合，新增 stage_replica 后保持兼容。
 alerts:
   - id: tts_kv_underutilized
     severity: critical

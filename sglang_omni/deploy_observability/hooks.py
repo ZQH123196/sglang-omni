@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from sglang_omni.deploy_observability import gpu_sampler
@@ -164,6 +165,54 @@ def resolve_scheduler_dp_rank(
     return os.environ.get("SGLANG_OMNI_DP_RANK")
 
 
+def read_extra_metric_labels(target: object | None) -> Mapping[str, object] | None:
+    """Read upstream engine extra_metric_labels from a scheduler or runner."""
+    if target is None:
+        return None
+    else:
+        pass
+    direct_labels = read_attribute(target, "extra_metric_labels")
+    if isinstance(direct_labels, Mapping):
+        return direct_labels
+    else:
+        pass
+    server_args = read_attribute(target, "server_args")
+    labels = read_attribute(server_args, "extra_metric_labels")
+    if isinstance(labels, Mapping):
+        return labels
+    else:
+        pass
+    tp_worker = read_attribute(target, "tp_worker")
+    worker_server_args = read_attribute(tp_worker, "server_args")
+    labels = read_attribute(worker_server_args, "extra_metric_labels")
+    if isinstance(labels, Mapping):
+        return labels
+    else:
+        return None
+
+
+def resolve_stage_replica_id(
+    explicit_stage_replica: object | None,
+    *targets: object | None,
+) -> object | None:
+    """Resolve stage_replica from an explicit value or upstream metric labels."""
+    if explicit_stage_replica is not None and str(explicit_stage_replica).strip():
+        return explicit_stage_replica
+    else:
+        pass
+    for target in targets:
+        labels = read_extra_metric_labels(target)
+        if labels is not None:
+            stage_replica = labels.get("stage_replica")
+            if stage_replica is not None and str(stage_replica).strip():
+                return stage_replica
+            else:
+                pass
+        else:
+            pass
+    return None
+
+
 def read_running_requests(scheduler: object | None) -> float | None:
     """Read the current scheduler running request count."""
     if scheduler is None:
@@ -297,6 +346,7 @@ def record_scheduler_sample(
     scheduler: object | None = None,
     *,
     dp_rank: object | None = None,
+    stage_replica: object | None = None,
     running_requests: object | None = None,
     queue_requests: object | None = None,
     kv_token_usage_ratio: object | None = None,
@@ -310,6 +360,7 @@ def record_scheduler_sample(
         record_scheduler_sample_inner(
             scheduler,
             dp_rank=dp_rank,
+            stage_replica=stage_replica,
             running_requests=running_requests,
             queue_requests=queue_requests,
             kv_token_usage_ratio=kv_token_usage_ratio,
@@ -326,6 +377,7 @@ def record_scheduler_sample_inner(
     scheduler: object | None,
     *,
     dp_rank: object | None,
+    stage_replica: object | None,
     running_requests: object | None,
     queue_requests: object | None,
     kv_token_usage_ratio: object | None,
@@ -361,6 +413,7 @@ def record_scheduler_sample_inner(
     else:
         pass
     resolved_dp_rank = resolve_scheduler_dp_rank(scheduler, dp_rank)
+    resolved_stage_replica = resolve_stage_replica_id(stage_replica, scheduler)
     effective_running = (
         running_requests
         if running_requests is not None
@@ -387,6 +440,7 @@ def record_scheduler_sample_inner(
         queue_requests=effective_queue,
         kv_token_usage_ratio=effective_kv_usage,
         decode_throughput_tokens_per_sec=effective_throughput,
+        stage_replica=resolved_stage_replica,
     )
     throughput_value = deploy_metrics.finite_float(effective_throughput)
     audio_delta = generated_audio_tokens_delta
@@ -394,13 +448,21 @@ def record_scheduler_sample_inner(
         audio_delta = compute_audio_tokens_delta(throughput_value, elapsed_seconds)
     else:
         pass
-    deploy_metrics.add_generated_audio_tokens(resolved_dp_rank, audio_delta)
+    deploy_metrics.add_generated_audio_tokens(
+        resolved_dp_rank,
+        audio_delta,
+        stage_replica=resolved_stage_replica,
+    )
     deferred_delta = kv_admit_deferred_delta
     if deferred_delta is None:
         deferred_delta = read_kv_admit_deferred_delta(scheduler)
     else:
         pass
-    deploy_metrics.add_kv_admit_deferred(resolved_dp_rank, deferred_delta)
+    deploy_metrics.add_kv_admit_deferred(
+        resolved_dp_rank,
+        deferred_delta,
+        stage_replica=resolved_stage_replica,
+    )
 
 
 def resolve_pool_object(target: object | None) -> object | None:
@@ -468,12 +530,14 @@ def record_pool_usage(
     target: object | None = None,
     *,
     dp_rank: object | None = None,
+    stage_replica: object | None = None,
     used_rows: object | None = None,
     capacity_rows: object | None = None,
 ) -> None:
     """Record decode-state pool usage from a runner, model, or pool; never raise."""
     try:
         pool = resolve_pool_object(target)
+        resolved_stage_replica = resolve_stage_replica_id(stage_replica, target, pool)
         resolved_dp_rank = dp_rank
         if resolved_dp_rank is None:
             resolved_dp_rank = os.environ.get("SGLANG_OMNI_DP_RANK")
@@ -495,6 +559,7 @@ def record_pool_usage(
             resolved_dp_rank,
             used_rows=used,
             capacity_rows=capacity,
+            stage_replica=resolved_stage_replica,
         )
     except Exception:
         LOGGER.debug("deploy observability pool sample failed", exc_info=True)

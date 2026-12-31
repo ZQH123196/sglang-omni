@@ -1,5 +1,8 @@
 # FORK_CHANGES — my-deploy 自研改动总台账
 
+> **2027-01-01 现行变更（A-2-2，分支 `fix/dp2-replica-label-20270101`，本地提交待合入 my-deploy）**：
+> - **dp2 分副本 stage_replica 标签**：`sglang_omni/deploy_observability/` 的核心 `sglang_deploy_*` 指标新增 `stage_replica` 标签（保留既有 `dp_rank`/`replica`），从上游引擎已注入的 `server_args.extra_metric_labels["stage_replica"]`（由 `config/runtime.py` 为进程副本 `tts_engine@r0/tts_engine@r1` 写入 `0/1`）解析，支持显式参数与 `DEPLOY_STAGE_REPLICA` env 覆盖、缺省 `0`；调度器与 decode-state 池钩子均传递该标签，dp2 两个副本不再在 MultiProcessCollector 同标签聚合中混在一起。GPU 指标保持主机级 `dp_rank`/`replica`/`gpu_index`，不附加可能误导的 `stage_replica`；`observability.yaml` 告警表达式仍用全局 `avg/max/sum` 聚合且不绑定具体标签集合，语法兼容新增标签（`sum` 总量不变、`max` 按副本取最大、`avg` 跨副本取均值）；离线单测补充单进程与多进程 dp2 副本区分及聚合校验。
+>
 > **2026-12-31 现行变更（Item #244，分支 `ZQH123196/fix-moss-decode-state-pool-1024-20261231`，已合入 my-deploy）**：
 > - **decode-state pool 耗尽修复**：retraction 时由 `MossTTSLocalModelRunner.on_request_retracted` 释放 row，re-prefill 在 `build_prefill_input_embeds` 先重新 `acquire_row` 再恢复 generation/sampling steps 与 audio history；`MossTtsLocalEngineBuilder.make_request_finished_callback` 返回 `model.reset_request`，覆盖 result_adapter 前异常/终态路径（`sglang_omni/models/moss_tts_local/{model_runner,engine_builder}.py`；`state_pool.py` 仅只读参考，未改）。
 > - **C-2-512 CUDA `indexSelectSmallIndex` 根因修复**：decode CUDA Graph padded input_ids 尾部与 prefill CUDA Graph 共享同尺寸 input_ids buffer 残留 cache-key hash，decode embedding 越界；`MossTTSLocalSGLangModel.decode_input_embeds` 将越界 id 映射到合法 row 0（`sglang_omni/models/moss_tts_local/sglang_model.py`），新增 CPU 单测覆盖。
@@ -63,14 +66,14 @@
 | `examples/configs/moss_tts_local_96gb_dp3.yaml` | 旧 Pro 6000 96GB 布局历史参考（N=3、weight_share、mps on、1024/1024；已 DEPRECATED，不再默认选中；注释注明继承默认 KV 98% 准入及关闭方式；`tts_engine.engine.enable_metrics: true`） | 上游提供等效多副本 YAML 或该部署拓扑下线；当前默认见 dp2 |
 | `examples/configs/moss_tts_local_prod.yaml` | MOSS-TTS Local 80G+ 显式覆盖非流式档（`start_tts.sh` 不再自动选中，仅 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖；max_running/cuda_graph_max_bs=1024；注释注明继承默认 KV 98% 准入及设 1.0 关闭方式；`tts_engine.engine.enable_metrics: true` 默认挂载 `/metrics`） | 上游提供等效生产档或该硬件档下线 |
 | `examples/configs/moss_tts_prod.yaml` | MOSS-TTS 生产档（gpu 0.60、max_running=1024、cuda_graph_max_bs=1024） | 上游默认与部署口径一致后移除 |
-| `observability.yaml` | 仓根自包含观测清单（对齐 spec-v1 §3.2：scrape、日志、6 个 keyMetrics、4 条红线告警；告警表达式只用 avg/max/sum 聚合，兼容指标 `replica` 维度） | 接入平台改用其他清单或上游原生提供等效清单时移除 |
+| `observability.yaml` | 仓根自包含观测清单（对齐 spec-v1 §3.2：scrape、日志、6 个 keyMetrics、4 条红线告警；核心指标标签口径含 `dp_rank`/`replica`/`stage_replica`，GPU 为主机级不附加 `stage_replica`；告警表达式只用 avg/max/sum 全局聚合，兼容指标 `replica` 与 `stage_replica` 维度） | 接入平台改用其他清单或上游原生提供等效清单时移除 |
 | `pyproject.toml` | 两条 `override-dependencies` 补丁：`nvidia-cudnn-frontend>=1.32.0`（flashinfer 与 firered extra 冲突）、`humming-kernels[cu13]==0.1.20`（CUDA 工具链混装） | 上游修复依赖冲突/升级 humming-kernels 并重新生成锁后可删除对应行 |
 | `sglang-omni-准入-handoff.md` | 2026-08 历史 handoff 存档（内容已过期；旧准入已于 2026-12-21 移除，仅历史参考） | 确认无外部引用后删除 |
 | `sglang_omni/config/schema.py` | `FactoryArgs` 新增 `kv_admission_token_usage_threshold` 可选浮点字段（0 < x <= 1，默认 None 继承工厂默认；1.0 关闭） | 准入闸门移除或上游提供等效配置字段时删除 |
 | `sglang_omni/deploy_observability/__init__.py` | 导出 `record_scheduler_sample`、`record_pool_usage`、`attach_to_omni_metrics` 三个永不抛异常钩子入口 | 部署观测目录整体移除时删除 |
 | `sglang_omni/deploy_observability/gpu_sampler.py` | 内嵌 5s NVML daemon 采样线程与 `stop_gpu_sampler()`；pynvml 不可用/初始化失败单次低噪告警并安全降级；写 GPU 利用率/显存/功耗指标（`dp_rank`/`replica`/`gpu_index`） | 部署观测目录整体移除时删除 |
-| `sglang_omni/deploy_observability/hooks.py` | 调度器/池/挂载三钩子实现：1s 节流、实时 running/queue/KV usage/throughput/KV admit 暂缓/音频 token 积分、decode-state 池占用兼容当前/未来形态、单进程或多进程注册与 GPU 采样启动；所有路径吞异常仅 debug | 部署观测目录整体移除时删除 |
-| `sglang_omni/deploy_observability/metrics.py` | 集中定义 11 个 `sglang_deploy_*` 指标（核心 + GPU），标签含 `dp_rank` 与 `replica`（`DEPLOY_REPLICA_ID` > 服务端口类 env > `dp_rank` 回退），按 `PROMETHEUS_MULTIPROC_DIR` 自动启用 MultiProcessValue | 部署观测目录整体移除时删除 |
+| `sglang_omni/deploy_observability/hooks.py` | 调度器/池/挂载三钩子实现：1s 节流、实时 running/queue/KV usage/throughput/KV admit 暂缓/音频 token 积分、decode-state 池占用兼容当前/未来形态、单进程或多进程注册与 GPU 采样启动；从调度器/runner 的上游 `extra_metric_labels["stage_replica"]`（`server_args.extra_metric_labels`，runner 经 `tp_worker.server_args`）解析并透传 `stage_replica`，支持显式参数与 `DEPLOY_STAGE_REPLICA` env 回退；所有路径吞异常仅 debug | 部署观测目录整体移除时删除 |
+| `sglang_omni/deploy_observability/metrics.py` | 集中定义 11 个 `sglang_deploy_*` 指标（核心 + GPU），核心指标标签含 `dp_rank`、`replica`（`DEPLOY_REPLICA_ID` > 服务端口类 env > `dp_rank` 回退）与 `stage_replica`（显式值 > 上游 `extra_metric_labels` > `DEPLOY_STAGE_REPLICA` env > `"0"` 回退，用于区分 dp2 进程副本）；GPU 指标保持主机级 `dp_rank`/`replica`/`gpu_index` 不附加 `stage_replica`；按 `PROMETHEUS_MULTIPROC_DIR` 自动启用 MultiProcessValue | 部署观测目录整体移除时删除 |
 | `sglang_omni/models/moss_tts/audio_tokenizer.py` | `DEFAULT_MOSS_TTS_AUDIO_TOKENIZER` 支持 `MOSS_TTS_AUDIO_TOKENIZER` env 注入；`DEFAULT_MOSS_TTS_LOCAL_AUDIO_TOKENIZER` 保持静态 fallback（local env 覆盖在 local/stages.py，不是死路径） | 上游原生支持按部署路径覆盖 codec 权重时移除 env 补丁 |
 | `sglang_omni/models/moss_tts/config.py` | `additional_speech_languages` 按模型卡补齐 22 种（总 31 种，含 Filipino）；旧准入移除后仍保留语言 whitelist 口径 | 上游补齐相同语言表后删除 |
 | `sglang_omni/models/moss_tts/continuation.py` | 新增 MOSS 续写模式共享规则：`mode` 解析/校验、引用字段判断、前缀采样裁剪与流式前缀 key | 上游原生支持相同续写协议后删除 |
@@ -95,7 +98,7 @@
 | `tests/test_start_tts_config_select.sh` | 显存分档（含 A100-80GB / 96GB 锁定 dp2、78GB 边界、40GB 默认不选 dev 档与未知回退）/显式 CONFIG 覆盖/默认 `moss_local` 选择/DEPLOY_ENV=dev 显式选择 40GB 与 48GB dev 档（含 38000/45999/46000 边界、小显存回退警告与显式 CONFIG 优先）且非 dev 不触发的测试 | 与 `start_tts.sh` 同步移除 |
 | `tests/test_start_tts_hardening.sh` | start_tts PM2 文件锁串行化/超时、MPS 陈旧状态安全清理、uv sync 超时与失败测试、uv sync 源默认华为云与 `UV_DEFAULT_INDEX` 覆盖测试，及 ecosystem.config.cjs KV 准入 env 白名单测试 | 与 `start_tts.sh` 同步移除 |
 | `tests/test_start_tts_model_sync.sh` | rsync 并发增量、幂等、失败即停、默认 `moss_local` 同步测试；覆盖 `PREP_ONLY=1` 无卡干净退出且不调用 pm2、`SKIP_CODE_SYNC=1`、`SKIP_MODEL_SYNC_IF_MATCH=1` 匹配跳过与本地/源变更重同步、uv 离线缓存缺包提示、仅 `.msgpack`/`.http` 元数据判缺失、有效缓存链接判存在、uv.lock 多版本 Python marker 选择 | 与 `start_tts.sh` 同步移除 |
-| `tests/unit_test/deploy_observability/test_deploy_observability.py` | 部署观测离线单测：指标名/`dp_rank`+`replica` 标签、调度器/池钩子实时提取、不抛异常、GPU 采样降级与假 NVML、单进程与多进程 `/metrics` 聚合解析，以及 `DEPLOY_REPLICA_ID` > 服务端口 > `dp_rank` 的 replica 隔离验证 | 部署观测目录整体移除时删除 |
+| `tests/unit_test/deploy_observability/test_deploy_observability.py` | 部署观测离线单测：指标名/`dp_rank`+`replica`+`stage_replica` 标签、调度器/池钩子实时提取与上游 `extra_metric_labels["stage_replica"]` 解析（dp2 0/1 同端口可区分且聚合保持总 running）、显式/`DEPLOY_STAGE_REPLICA` env/缺省回退、不抛异常、GPU 采样降级与假 NVML、单进程与多进程 `/metrics` 解析聚合，以及 `DEPLOY_REPLICA_ID` > 服务端口 > `dp_rank` 的 replica 隔离验证 | 部署观测目录整体移除时删除 |
 | `tests/unit_test/ming3_tts/test_ming3_dense_tts.py` | 增加 DENSE_MAXIMUM_DECODE_STEPS=1000 与 200 token 段落在上下文内的回归断言 | 上游已有等价测试后删除 |
 | `tests/unit_test/moss_tts/test_continuation.py` | MOSS-TTS 续写模式、前缀裁剪公式与批量/整段声码器裁剪测试 | 与续写实现同进同退 |
 | `tests/unit_test/moss_tts/test_pipeline.py` | 断言默认 max_new_tokens 改为 7500 | 与 7500 默认值同进同退 |
@@ -138,12 +141,12 @@
 
 ## Section 4 自包含可观测暴露口（feat/deploy-observability-20261231）
 
-- 新增目录 `sglang_omni/deploy_observability/`（上游无此目录，未来 squash 合并零冲突）：`metrics.py` 集中定义 `dp_rank` + `replica` 标签指标（运行请求、队列、KV 占用、Decode 吞吐、音频生成 token 累计、KV 98% 准入暂缓累计、decode-state 池占用/容量、GPU 利用率/显存/功耗）；`replica` 优先取 `DEPLOY_REPLICA_ID`，其次服务端口类 env（`SGLANG_OMNI_SERVER_PORT`/`TTS_PORT`/`PORT`），缺省回退 `dp_rank`；`gpu_sampler.py` 内嵌 5 秒轻量 NVML daemon 采样线程，pynvml 不可用时安全降级；`hooks.py` 提供永不抛异常的 `record_scheduler_sample(...)`、`record_pool_usage(...)`、`attach_to_omni_metrics(...)`。
+- 新增目录 `sglang_omni/deploy_observability/`（上游无此目录，未来 squash 合并零冲突）：`metrics.py` 集中定义核心 `dp_rank` + `replica` + `stage_replica` 标签指标（运行请求、队列、KV 占用、Decode 吞吐、音频生成 token 累计、KV 98% 准入暂缓累计、decode-state 池占用/容量）与主机级 GPU 指标（`dp_rank`/`replica`/`gpu_index`，不附加 `stage_replica`）；`replica` 优先取 `DEPLOY_REPLICA_ID`，其次服务端口类 env（`SGLANG_OMNI_SERVER_PORT`/`TTS_PORT`/`PORT`），缺省回退 `dp_rank`；`stage_replica` 对齐上游引擎指标命名，显式值 > 上游 `server_args.extra_metric_labels["stage_replica"]`（由 `config/runtime.py` 对扩展后的进程副本写入 `0/1`）> `DEPLOY_STAGE_REPLICA` env > `"0"` 回退，dp2 两个 `pipeline@r0/r1` 副本因此可按 `stage_replica` 区分，且不写 `by(stage_replica)` 的 `avg/max/sum` 查询仍保持全局聚合兼容；`gpu_sampler.py` 内嵌 5 秒轻量 NVML daemon 采样线程，pynvml 不可用时安全降级；`hooks.py` 提供永不抛异常的 `record_scheduler_sample(...)`、`record_pool_usage(...)`、`attach_to_omni_metrics(...)`。
 - 上游既有文件仅 3 处单行钩子：
   1. `sglang_omni/scheduling/omni_scheduler.py` `get_next_batch_to_run()` 首行调用 `record_scheduler_sample(self)`；
   2. `sglang_omni/models/moss_tts_local/model_runner.py` `before_decode()` 在 `write_decode_input_embedding(...)` 后调用 `record_pool_usage(self)`；
   3. `sglang_omni/serve/audio_metrics.py` `create_omni_metrics()` 在 `registry.register(metrics)` 后调用 `attach_to_omni_metrics(metrics)`，复用既有 `/metrics` 与 `MultiProcessCollector`，不另开端口。
-- 全部 `examples/configs/moss_tts_local_*.yaml`（含 96gb_dp2/dp3/prod/48gb/40gb/48gb dev/上游非流式回退档）均显式开启 `stages.tts_engine.engine.enable_metrics: true`，使 `/metrics` 默认挂载；仓根新增 `observability.yaml`（对齐 spec-v1 §3.2：核心指标与 4 条告警红线，聚合表达式兼容 `replica` 维度）；离线单测位于 `tests/unit_test/deploy_observability/test_deploy_observability.py`。
+- 全部 `examples/configs/moss_tts_local_*.yaml`（含 96gb_dp2/dp3/prod/48gb/40gb/48gb dev/上游非流式回退档）均显式开启 `stages.tts_engine.engine.enable_metrics: true`，使 `/metrics` 默认挂载；仓根新增 `observability.yaml`（对齐 spec-v1 §3.2：核心指标与 4 条告警红线，聚合表达式兼容 `replica` 与 `stage_replica` 维度，原生 `stage`/`model_name` 等上游指标标签保持不变）；离线单测位于 `tests/unit_test/deploy_observability/test_deploy_observability.py`。
 
 ## 附录 A 从上游 cookbook 迁出的本地说明
 

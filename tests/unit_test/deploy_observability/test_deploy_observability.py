@@ -40,10 +40,31 @@ REPLICA_ENV_NAMES = (
     metrics.REPLICA_ID_ENV,
     *metrics.REPLICA_PORT_ENV_NAMES,
 )
+ISOLATED_ENV_NAMES = (
+    *REPLICA_ENV_NAMES,
+    metrics.STAGE_REPLICA_ENV,
+)
 
 
-def core_labels(dp_rank: str) -> dict[str, str]:
-    return {"dp_rank": dp_rank, "replica": dp_rank}
+def core_labels(dp_rank: str, stage_replica: str = "0") -> dict[str, str]:
+    return {
+        "dp_rank": dp_rank,
+        "replica": dp_rank,
+        "stage_replica": stage_replica,
+    }
+
+
+def replica_labels(
+    replica: str,
+    *,
+    dp_rank: str = "0",
+    stage_replica: str = "0",
+) -> dict[str, str]:
+    return {
+        "dp_rank": dp_rank,
+        "replica": replica,
+        "stage_replica": stage_replica,
+    }
 
 
 def gpu_labels(dp_rank: str, gpu_index: str) -> dict[str, str]:
@@ -72,7 +93,7 @@ def sample_value(exposition: str, sample_name: str, labels: dict[str, str]) -> o
 
 def subprocess_environment(tmp_path: Path, use_multiprocess: bool) -> dict[str, str]:
     environment = dict(os.environ)
-    for env_name in REPLICA_ENV_NAMES:
+    for env_name in ISOLATED_ENV_NAMES:
         environment.pop(env_name, None)
     existing_pythonpath = environment.get("PYTHONPATH", "")
     environment["PYTHONPATH"] = (
@@ -93,7 +114,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
         self.original_sample_interval = hooks.SCHEDULER_SAMPLE_MIN_INTERVAL_SECONDS
         self.saved_replica_env = {
             env_name: os.environ.pop(env_name, None)
-            for env_name in REPLICA_ENV_NAMES
+            for env_name in ISOLATED_ENV_NAMES
         }
 
     def tearDown(self) -> None:
@@ -136,7 +157,12 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
                 name,
             )
             for label_set in labels:
-                self.assertEqual(set(label_set), {"dp_rank", "replica"}, name)
+                self.assertEqual(
+                    set(label_set),
+                    {"dp_rank", "replica", "stage_replica"},
+                    name,
+                )
+                self.assertEqual(label_set["stage_replica"], "0", name)
         for name in GPU_METRIC_NAMES:
             self.assertIn(name, parsed, name)
             matches = [
@@ -196,7 +222,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_running_requests",
-                {"dp_rank": "0", "replica": "replica-a"},
+                replica_labels("replica-a"),
             ),
             1.0,
         )
@@ -204,7 +230,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_running_requests",
-                {"dp_rank": "0", "replica": "replica-b"},
+                replica_labels("replica-b"),
             ),
             2.0,
         )
@@ -212,7 +238,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_kv_token_usage_ratio",
-                {"dp_rank": "0", "replica": "replica-a"},
+                replica_labels("replica-a"),
             ),
             0.2,
         )
@@ -220,7 +246,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_kv_token_usage_ratio",
-                {"dp_rank": "0", "replica": "replica-b"},
+                replica_labels("replica-b"),
             ),
             0.8,
         )
@@ -228,7 +254,7 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_running_requests",
-                {"dp_rank": "0", "replica": "8001"},
+                replica_labels("8001"),
             ),
             3.0,
         )
@@ -236,9 +262,112 @@ class DeployObservabilityMetricsTest(unittest.TestCase):
             sample_value(
                 exposition,
                 "sglang_deploy_running_requests",
-                {"dp_rank": "0", "replica": "0"},
+                replica_labels("0"),
             )
         )
+
+    def test_stage_replica_label_separates_dp2_stage_processes(self) -> None:
+        hooks.SCHEDULER_SAMPLE_MIN_INTERVAL_SECONDS = 0.0
+        with patch.dict(os.environ, {"SGLANG_OMNI_SERVER_PORT": "8000"}):
+            for replica_index, running_requests, kv_ratio in (
+                ("0", 4, 0.3),
+                ("1", 7, 0.8),
+            ):
+                scheduler = SimpleNamespace(
+                    attn_dp_rank=0,
+                    server_args=SimpleNamespace(
+                        extra_metric_labels={
+                            "stage": "tts_engine",
+                            "stage_replica": replica_index,
+                        }
+                    ),
+                    running_batch=SimpleNamespace(
+                        reqs=list(range(running_requests))
+                    ),
+                    waiting_queue=[],
+                )
+                hooks.record_scheduler_sample(
+                    scheduler,
+                    kv_token_usage_ratio=kv_ratio,
+                    force=True,
+                )
+        with patch.dict(os.environ, {"SGLANG_OMNI_SERVER_PORT": "8000"}):
+            for replica_index, used_rows in (("0", 1), ("1", 3)):
+                runner = SimpleNamespace(
+                    tp_worker=SimpleNamespace(
+                        server_args=SimpleNamespace(
+                            extra_metric_labels={
+                                "stage": "tts_engine",
+                                "stage_replica": replica_index,
+                            }
+                        )
+                    ),
+                    model=SimpleNamespace(
+                        state_pool=SimpleNamespace(
+                            capacity_rows=1024,
+                            used_rows=used_rows,
+                        )
+                    ),
+                )
+                hooks.record_pool_usage(runner)
+        exposition = generate_latest(metrics.DEPLOY_REGISTRY).decode()
+        labels_r0 = replica_labels("8000", stage_replica="0")
+        labels_r1 = replica_labels("8000", stage_replica="1")
+        self.assertEqual(
+            sample_value(
+                exposition, "sglang_deploy_running_requests", labels_r0
+            ),
+            4.0,
+        )
+        self.assertEqual(
+            sample_value(
+                exposition, "sglang_deploy_running_requests", labels_r1
+            ),
+            7.0,
+        )
+        self.assertEqual(
+            sample_value(
+                exposition,
+                "sglang_deploy_kv_token_usage_ratio",
+                labels_r0,
+            ),
+            0.3,
+        )
+        self.assertEqual(
+            sample_value(
+                exposition,
+                "sglang_deploy_kv_token_usage_ratio",
+                labels_r1,
+            ),
+            0.8,
+        )
+        self.assertEqual(
+            sample_value(
+                exposition,
+                "sglang_deploy_decode_state_pool_used",
+                labels_r0,
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            sample_value(
+                exposition,
+                "sglang_deploy_decode_state_pool_used",
+                labels_r1,
+            ),
+            3.0,
+        )
+        parsed = parse_samples(exposition)
+        running_total = sum(
+            sample.value
+            for sample in parsed["sglang_deploy_running_requests"]
+            if sample.labels.get("replica") == "8000"
+        )
+        self.assertEqual(running_total, 11.0)
+        with patch.dict(os.environ, {metrics.STAGE_REPLICA_ENV: "7"}):
+            self.assertEqual(metrics.normalize_stage_replica(None), "7")
+            self.assertEqual(metrics.normalize_stage_replica("1"), "1")
+        self.assertEqual(metrics.normalize_stage_replica(None), "0")
 
     def test_scheduler_hook_extracts_live_scheduler_state(self) -> None:
         hooks.SCHEDULER_SAMPLE_MIN_INTERVAL_SECONDS = 0.0
@@ -548,7 +677,11 @@ samples = {
     sample.name: sample.value
     for family in families
     for sample in family.samples
-    if dict(sample.labels) == {"dp_rank": "3", "replica": "3"}
+    if dict(sample.labels) == {
+        "dp_rank": "3",
+        "replica": "3",
+        "stage_replica": "0",
+    }
 }
 assert "sglang_deploy_running_requests" in names, names
 assert samples["sglang_deploy_running_requests"] == 7.0, samples
@@ -626,7 +759,11 @@ text = generate_latest(registry).decode()
 samples = {}
 for family in text_string_to_metric_families(text):
     for sample in family.samples:
-        if dict(sample.labels) == {"dp_rank": "5", "replica": "5"}:
+        if dict(sample.labels) == {
+            "dp_rank": "5",
+            "replica": "5",
+            "stage_replica": "0",
+        }:
             samples[sample.name] = sample.value
 assert samples["sglang_deploy_running_requests"] == 8.0, samples
 assert samples["sglang_deploy_queue_requests"] == 2.0, samples
@@ -643,6 +780,99 @@ print("MULTI_OK")
                 env=environment,
             )
             self.assertIn("MULTI_OK", result.stdout)
+
+
+    def test_multiprocess_dp2_stage_replicas_stay_distinct(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            tmp_path = Path(raw_directory) / "multiproc"
+            tmp_path.mkdir(parents=True, exist_ok=True)
+            environment = subprocess_environment(tmp_path, True)
+            environment["SGLANG_OMNI_SERVER_PORT"] = "8000"
+            writer_script = """
+import sys
+from types import SimpleNamespace
+from prometheus_client import CollectorRegistry
+from sglang_omni.deploy_observability import (
+    attach_to_omni_metrics,
+    record_scheduler_sample,
+)
+
+stage_replica = sys.argv[1]
+running = float(sys.argv[2])
+kv_ratio = float(sys.argv[3])
+tokens = float(sys.argv[4])
+
+class FakeOmniMetrics:
+    def __init__(self) -> None:
+        self.registry = CollectorRegistry()
+        self.registry.register(self)
+    def collect(self):
+        return iter(())
+
+omni_metrics = FakeOmniMetrics()
+attach_to_omni_metrics(omni_metrics, start_gpu_sampler_thread=False)
+scheduler = SimpleNamespace(
+    attn_dp_rank=0,
+    server_args=SimpleNamespace(
+        extra_metric_labels={
+            "stage": "tts_engine",
+            "stage_replica": stage_replica,
+        }
+    ),
+)
+record_scheduler_sample(
+    scheduler,
+    running_requests=running,
+    queue_requests=1,
+    kv_token_usage_ratio=kv_ratio,
+    generated_audio_tokens_delta=tokens,
+    force=True,
+)
+print("WRITER_OK")
+"""
+            for arguments in (
+                ("0", "4", "0.60", "10"),
+                ("1", "7", "0.70", "15"),
+            ):
+                result = subprocess.run(
+                    [sys.executable, "-c", writer_script, *arguments],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env=environment,
+                )
+                self.assertIn("WRITER_OK", result.stdout)
+            reader_script = """
+from prometheus_client import CollectorRegistry, generate_latest, multiprocess
+from prometheus_client.parser import text_string_to_metric_families
+registry = CollectorRegistry()
+multiprocess.MultiProcessCollector(registry)
+text = generate_latest(registry).decode()
+samples = {}
+for family in text_string_to_metric_families(text):
+    for sample in family.samples:
+        labels = dict(sample.labels)
+        if labels.get("dp_rank") == "0" and labels.get("replica") == "8000":
+            samples[(sample.name, labels["stage_replica"])] = sample.value
+assert samples[("sglang_deploy_running_requests", "0")] == 4.0, samples
+assert samples[("sglang_deploy_running_requests", "1")] == 7.0, samples
+assert samples[("sglang_deploy_kv_token_usage_ratio", "0")] == 0.6, samples
+assert samples[("sglang_deploy_kv_token_usage_ratio", "1")] == 0.7, samples
+assert samples[("sglang_deploy_generated_audio_tokens_total", "0")] == 10.0, samples
+assert samples[("sglang_deploy_generated_audio_tokens_total", "1")] == 15.0, samples
+assert samples[("sglang_deploy_running_requests", "0")] + samples[("sglang_deploy_running_requests", "1")] == 11.0, samples
+print("MULTI_DP2_OK")
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", reader_script],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=environment,
+            )
+            self.assertIn("MULTI_DP2_OK", result.stdout)
 
 
 if __name__ == "__main__":
