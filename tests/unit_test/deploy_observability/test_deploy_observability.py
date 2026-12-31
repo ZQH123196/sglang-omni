@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import yaml
 from prometheus_client import generate_latest
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -873,6 +875,57 @@ print("MULTI_DP2_OK")
                 env=environment,
             )
             self.assertIn("MULTI_DP2_OK", result.stdout)
+
+
+class ObservabilityManifestTest(unittest.TestCase):
+    def load_manifest(self) -> dict:
+        manifest_path = REPO_ROOT / "observability.yaml"
+        with manifest_path.open(encoding="utf-8") as handle:
+            return yaml.safe_load(handle)
+
+    def test_alert_rules_are_unique_and_reference_defined_metrics(self) -> None:
+        manifest = self.load_manifest()
+        metric_names = set(CORE_METRIC_NAMES) | set(GPU_METRIC_NAMES)
+        for entry in manifest["keyMetrics"]:
+            self.assertIn(entry["name"], metric_names)
+        alerts = manifest["alerts"]
+        self.assertIsInstance(alerts, list)
+        seen_ids: set[str] = set()
+        for alert in alerts:
+            self.assertNotIn(alert["id"], seen_ids)
+            seen_ids.add(alert["id"])
+            self.assertIn(alert["severity"], {"warning", "critical"})
+            self.assertRegex(alert["for"], r"^[1-9][0-9]*[smh]$")
+            expr = alert["expr"]
+            self.assertIsInstance(expr, str)
+            self.assertEqual(expr.count("("), expr.count(")"), alert["id"])
+            referenced = set(re.findall(r"sglang_deploy_[a-z0-9_]+", expr))
+            self.assertTrue(referenced, alert["id"])
+            self.assertLessEqual(referenced, metric_names, alert["id"])
+            self.assertTrue(alert["summary"], alert["id"])
+
+    def test_early_supply_underutilized_warning_rule(self) -> None:
+        manifest = self.load_manifest()
+        alert_id = "sglang_deploy_supply_underutilized_early_warning"
+        alerts = [
+            alert for alert in manifest["alerts"] if alert["id"] == alert_id
+        ]
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(alert["severity"], "warning")
+        self.assertEqual(alert["for"], "3m")
+        expected_expr = (
+            "(avg(sglang_deploy_kv_token_usage_ratio) < 0.70 or "
+            "(sum(sglang_deploy_queue_requests) == 0 and "
+            "avg(sglang_deploy_kv_token_usage_ratio) < 0.75)) and "
+            "sum(sglang_deploy_running_requests) > 0"
+        )
+        self.assertEqual(" ".join(alert["expr"].split()), expected_expr)
+        summary = alert["summary"]
+        self.assertIn("有运行请求", summary)
+        self.assertIn("队列为空", summary)
+        self.assertIn("0.75", summary)
+        self.assertIn("0.70", summary)
 
 
 if __name__ == "__main__":

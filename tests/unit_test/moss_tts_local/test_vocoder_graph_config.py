@@ -134,11 +134,20 @@ def test_vocoder_graph_yaml_and_cli_do_not_change_ar_settings(monkeypatch) -> No
         "vocoder_cuda_graph_frames": [5, 25],
         "vocoder_cuda_graph_min_free_gb": 4.5,
     }
+    default_engine_stage = default.stage_named("tts_engine")
+    assert default_engine_stage.engine is not None
+    assert "enable_metrics" not in default_engine_stage.engine.overrides()
+    expected_stage_dump = default_engine_stage.model_dump()
+    expected_stage_dump["engine"]["enable_metrics"] = True
+    expected_engine_overrides = {
+        **default_engine_stage.engine.overrides(),
+        "enable_metrics": True,
+    }
     for candidate in (config, overridden):
-        assert (
-            candidate.stage_named("tts_engine").model_dump()
-            == default.stage_named("tts_engine").model_dump()
-        )
+        engine_stage = candidate.stage_named("tts_engine")
+        assert engine_stage.engine is not None
+        assert engine_stage.model_dump() == expected_stage_dump
+        assert engine_stage.engine.overrides() == expected_engine_overrides
         assert candidate.stage_factory_kwargs(
             "tts_engine"
         ) == default.stage_factory_kwargs("tts_engine")

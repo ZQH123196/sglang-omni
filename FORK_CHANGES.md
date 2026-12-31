@@ -1,5 +1,9 @@
 # FORK_CHANGES — my-deploy 自研改动总台账
 
+> **2027-01-01 现行变更（A-3，分支 `fix/dp2-replica-label-20270101`，本地提交待合入 my-deploy）**：
+> - **observability.yaml 早期供料不足预警**：新增 warning 级 `sglang_deploy_supply_underutilized_early_warning`（`for: 3m`），表达式 `(avg(sglang_deploy_kv_token_usage_ratio) < 0.70 or (sum(sglang_deploy_queue_requests) == 0 and avg(sglang_deploy_kv_token_usage_ratio) < 0.75)) and sum(sglang_deploy_running_requests) > 0`；两个 KV 条件先由外层括号合并再由 `running > 0` 守卫，所有聚合均为无标签全局 `avg/sum`，兼容 dp2 `stage_replica` 拆分并对齐各副本，空序列或无运行请求不触发；用于比 critical `tts_kv_underutilized`（<0.50）提前约 15 分钟暴露反压/掉档。离线单测补充 `observability.yaml` 清单静态校验（规则唯一性、指标名存在、括号配对、新规则条件/阈值/for/severity/文案）。
+> - **单测兼容修复**：`tests/unit_test/moss_tts_local/test_vocoder_graph_config.py::test_vocoder_graph_yaml_and_cli_do_not_change_ar_settings` 兼容 `examples/configs/moss_tts_local_non_streaming.yaml` 新增的 `stages.tts_engine.engine.enable_metrics: true`：显式断言该字段是 YAML 解析后 `tts_engine` 相对默认配置的唯一 AR 配置差异（stage dump/engine overrides 均仅多 `enable_metrics: true`），其余 AR 参数与 `stage_factory_kwargs("tts_engine")` 仍保持默认，不弱化原“vocoder 图 YAML/CLI 不改 AR 设置”语义。
+>
 > **2027-01-01 现行变更（A-2-2，分支 `fix/dp2-replica-label-20270101`，本地提交待合入 my-deploy）**：
 > - **dp2 分副本 stage_replica 标签**：`sglang_omni/deploy_observability/` 的核心 `sglang_deploy_*` 指标新增 `stage_replica` 标签（保留既有 `dp_rank`/`replica`），从上游引擎已注入的 `server_args.extra_metric_labels["stage_replica"]`（由 `config/runtime.py` 为进程副本 `tts_engine@r0/tts_engine@r1` 写入 `0/1`）解析，支持显式参数与 `DEPLOY_STAGE_REPLICA` env 覆盖、缺省 `0`；调度器与 decode-state 池钩子均传递该标签，dp2 两个副本不再在 MultiProcessCollector 同标签聚合中混在一起。GPU 指标保持主机级 `dp_rank`/`replica`/`gpu_index`，不附加可能误导的 `stage_replica`；`observability.yaml` 告警表达式仍用全局 `avg/max/sum` 聚合且不绑定具体标签集合，语法兼容新增标签（`sum` 总量不变、`max` 按副本取最大、`avg` 跨副本取均值）；离线单测补充单进程与多进程 dp2 副本区分及聚合校验。
 >
@@ -66,7 +70,7 @@
 | `examples/configs/moss_tts_local_96gb_dp3.yaml` | 旧 Pro 6000 96GB 布局历史参考（N=3、weight_share、mps on、1024/1024；已 DEPRECATED，不再默认选中；注释注明继承默认 KV 98% 准入及关闭方式；`tts_engine.engine.enable_metrics: true`） | 上游提供等效多副本 YAML 或该部署拓扑下线；当前默认见 dp2 |
 | `examples/configs/moss_tts_local_prod.yaml` | MOSS-TTS Local 80G+ 显式覆盖非流式档（`start_tts.sh` 不再自动选中，仅 CONFIG / CONFIG_MOSS_LOCAL 显式覆盖；max_running/cuda_graph_max_bs=1024；注释注明继承默认 KV 98% 准入及设 1.0 关闭方式；`tts_engine.engine.enable_metrics: true` 默认挂载 `/metrics`） | 上游提供等效生产档或该硬件档下线 |
 | `examples/configs/moss_tts_prod.yaml` | MOSS-TTS 生产档（gpu 0.60、max_running=1024、cuda_graph_max_bs=1024） | 上游默认与部署口径一致后移除 |
-| `observability.yaml` | 仓根自包含观测清单（对齐 spec-v1 §3.2：scrape、日志、6 个 keyMetrics、4 条红线告警；核心指标标签口径含 `dp_rank`/`replica`/`stage_replica`，GPU 为主机级不附加 `stage_replica`；告警表达式只用 avg/max/sum 全局聚合，兼容指标 `replica` 与 `stage_replica` 维度） | 接入平台改用其他清单或上游原生提供等效清单时移除 |
+| `observability.yaml` | 仓根自包含观测清单（对齐 spec-v1 §3.2：scrape、日志、6 个 keyMetrics、5 条告警=4 条红线+warning `sglang_deploy_supply_underutilized_early_warning`；核心指标标签口径含 `dp_rank`/`replica`/`stage_replica`，GPU 为主机级不附加 `stage_replica`；告警表达式只用 avg/max/sum 全局聚合，兼容指标 `replica` 与 `stage_replica` 维度；早期预警 `for: 3m`，条件 `(avg(kv)<0.70 or (sum(queue)==0 and avg(kv)<0.75)) and sum(running)>0`，全部空标签全局聚合对齐多副本并在无运行请求/空序列时不误报） | 接入平台改用其他清单或上游原生提供等效清单时移除 |
 | `pyproject.toml` | 两条 `override-dependencies` 补丁：`nvidia-cudnn-frontend>=1.32.0`（flashinfer 与 firered extra 冲突）、`humming-kernels[cu13]==0.1.20`（CUDA 工具链混装） | 上游修复依赖冲突/升级 humming-kernels 并重新生成锁后可删除对应行 |
 | `sglang-omni-准入-handoff.md` | 2026-08 历史 handoff 存档（内容已过期；旧准入已于 2026-12-21 移除，仅历史参考） | 确认无外部引用后删除 |
 | `sglang_omni/config/schema.py` | `FactoryArgs` 新增 `kv_admission_token_usage_threshold` 可选浮点字段（0 < x <= 1，默认 None 继承工厂默认；1.0 关闭） | 准入闸门移除或上游提供等效配置字段时删除 |
@@ -98,7 +102,7 @@
 | `tests/test_start_tts_config_select.sh` | 显存分档（含 A100-80GB / 96GB 锁定 dp2、78GB 边界、40GB 默认不选 dev 档与未知回退）/显式 CONFIG 覆盖/默认 `moss_local` 选择/DEPLOY_ENV=dev 显式选择 40GB 与 48GB dev 档（含 38000/45999/46000 边界、小显存回退警告与显式 CONFIG 优先）且非 dev 不触发的测试 | 与 `start_tts.sh` 同步移除 |
 | `tests/test_start_tts_hardening.sh` | start_tts PM2 文件锁串行化/超时、MPS 陈旧状态安全清理、uv sync 超时与失败测试、uv sync 源默认华为云与 `UV_DEFAULT_INDEX` 覆盖测试，及 ecosystem.config.cjs KV 准入 env 白名单测试 | 与 `start_tts.sh` 同步移除 |
 | `tests/test_start_tts_model_sync.sh` | rsync 并发增量、幂等、失败即停、默认 `moss_local` 同步测试；覆盖 `PREP_ONLY=1` 无卡干净退出且不调用 pm2、`SKIP_CODE_SYNC=1`、`SKIP_MODEL_SYNC_IF_MATCH=1` 匹配跳过与本地/源变更重同步、uv 离线缓存缺包提示、仅 `.msgpack`/`.http` 元数据判缺失、有效缓存链接判存在、uv.lock 多版本 Python marker 选择 | 与 `start_tts.sh` 同步移除 |
-| `tests/unit_test/deploy_observability/test_deploy_observability.py` | 部署观测离线单测：指标名/`dp_rank`+`replica`+`stage_replica` 标签、调度器/池钩子实时提取与上游 `extra_metric_labels["stage_replica"]` 解析（dp2 0/1 同端口可区分且聚合保持总 running）、显式/`DEPLOY_STAGE_REPLICA` env/缺省回退、不抛异常、GPU 采样降级与假 NVML、单进程与多进程 `/metrics` 解析聚合，以及 `DEPLOY_REPLICA_ID` > 服务端口 > `dp_rank` 的 replica 隔离验证 | 部署观测目录整体移除时删除 |
+| `tests/unit_test/deploy_observability/test_deploy_observability.py` | 部署观测离线单测：指标名/`dp_rank`+`replica`+`stage_replica` 标签、调度器/池钩子实时提取与上游 `extra_metric_labels["stage_replica"]` 解析（dp2 0/1 同端口可区分且聚合保持总 running）、显式/`DEPLOY_STAGE_REPLICA` env/缺省回退、不抛异常、GPU 采样降级与假 NVML、单进程与多进程 `/metrics` 解析聚合、`DEPLOY_REPLICA_ID` > 服务端口 > `dp_rank` 的 replica 隔离验证，以及 `observability.yaml` 清单静态校验（规则 id 唯一/severity/for/括号配对/指标名白名单/早期预警条件阈值文案断言） | 部署观测目录整体移除时删除 |
 | `tests/unit_test/ming3_tts/test_ming3_dense_tts.py` | 增加 DENSE_MAXIMUM_DECODE_STEPS=1000 与 200 token 段落在上下文内的回归断言 | 上游已有等价测试后删除 |
 | `tests/unit_test/moss_tts/test_continuation.py` | MOSS-TTS 续写模式、前缀裁剪公式与批量/整段声码器裁剪测试 | 与续写实现同进同退 |
 | `tests/unit_test/moss_tts/test_pipeline.py` | 断言默认 max_new_tokens 改为 7500 | 与 7500 默认值同进同退 |
@@ -107,6 +111,7 @@
 | `tests/unit_test/moss_tts_local/test_continuation.py` | MOSS-TTS Local 续写 prompt/前缀编码及非法显式续写校验测试 | 与 local 续写实现同进同退 |
 | `tests/unit_test/moss_tts_local/test_pipeline.py` | 默认 7500、local tokenizer 覆盖优先级、生产 YAML 行数校验、dev 单卡混跑 40GB/48GB YAML schema 加载与 ≥8 GiB FA 显存余量校验，以及 YAML `kv_admission_token_usage_threshold` 校验与工厂/ builder 构造参数测试 | 与 local 适配及准入闸门同进同退 |
 | `tests/unit_test/moss_tts_local/test_streaming_vocoder.py` | local 流式/批量声码器续写前缀裁剪、槽位与续写状态清理测试 | 与 local 声码器续写实现同进同退 |
+| `tests/unit_test/moss_tts_local/test_vocoder_graph_config.py` | 兼容 `moss_tts_local_non_streaming.yaml` 新增 `stages.tts_engine.engine.enable_metrics: true`：显式断言 vocoder 图 YAML/CLI 下唯一 AR 差异为 `enable_metrics=true`，其余 `tts_engine` stage dump/overrides/factory kwargs 与默认配置一致 | 上游提供等效指标默认开关或 vocoder 图策略测试变化时调整 |
 | `tests/unit_test/pipeline/test_scheduler.py` | 新增真实 OmniScheduler + CPU allocator 的实时 KV pool usage 准入测试（分配 127/128 token 触发暂停、释放后恢复） | 随准入闸门测试一并移除 |
 | `tests/unit_test/scheduling/test_kv_admission_gate.py` | 新增极简 KV 准入单测：阈值暂停/恢复/零运行放行/chunked 绕过/多路径运行判据/observer 缺失异常与限频告警/暂停日志状态/阈值 env 解析/配置校验/工厂默认与 builder 转发 | 随准入闸门测试一并移除 |
 | `tests/unit_test/scheduling/test_prefill_coalesce_gate.py` | 更新 prefill 调度 stub 以覆盖新准入字段与调度器测试路径 | 随准入或 coalesce 测试变化调整 |
@@ -146,7 +151,7 @@
   1. `sglang_omni/scheduling/omni_scheduler.py` `get_next_batch_to_run()` 首行调用 `record_scheduler_sample(self)`；
   2. `sglang_omni/models/moss_tts_local/model_runner.py` `before_decode()` 在 `write_decode_input_embedding(...)` 后调用 `record_pool_usage(self)`；
   3. `sglang_omni/serve/audio_metrics.py` `create_omni_metrics()` 在 `registry.register(metrics)` 后调用 `attach_to_omni_metrics(metrics)`，复用既有 `/metrics` 与 `MultiProcessCollector`，不另开端口。
-- 全部 `examples/configs/moss_tts_local_*.yaml`（含 96gb_dp2/dp3/prod/48gb/40gb/48gb dev/上游非流式回退档）均显式开启 `stages.tts_engine.engine.enable_metrics: true`，使 `/metrics` 默认挂载；仓根新增 `observability.yaml`（对齐 spec-v1 §3.2：核心指标与 4 条告警红线，聚合表达式兼容 `replica` 与 `stage_replica` 维度，原生 `stage`/`model_name` 等上游指标标签保持不变）；离线单测位于 `tests/unit_test/deploy_observability/test_deploy_observability.py`。
+- 全部 `examples/configs/moss_tts_local_*.yaml`（含 96gb_dp2/dp3/prod/48gb/40gb/48gb dev/上游非流式回退档）均显式开启 `stages.tts_engine.engine.enable_metrics: true`，使 `/metrics` 默认挂载；仓根新增 `observability.yaml`（对齐 spec-v1 §3.2：核心指标与 5 条告警=4 条告警红线 + warning 级早期供料不足预警 `sglang_deploy_supply_underutilized_early_warning`，聚合表达式兼容 `replica` 与 `stage_replica` 维度，原生 `stage`/`model_name` 等上游指标标签保持不变）；离线单测位于 `tests/unit_test/deploy_observability/test_deploy_observability.py`（含清单与告警静态校验）。
 
 ## 附录 A 从上游 cookbook 迁出的本地说明
 

@@ -38,6 +38,14 @@ keyMetrics:
 # 本项目自维护的告警红线（直接对齐 docs/deploy/record-standard.md）
 # 下列表达式继续使用全局 avg/max/sum 聚合，不绑定具体标签集合，新增 stage_replica 后保持兼容。
 alerts:
+  # 早期供料不足预警：比 tts_kv_underutilized（<0.50 critical）更早暴露反压/掉档。
+  # 外层括号先合并两个 KV 条件，再由 running 守卫约束；全部为无标签全局聚合，
+  # 多副本 stage_replica 对齐时无需 on()/分组，空序列或 running=0 均不会触发。
+  - id: sglang_deploy_supply_underutilized_early_warning
+    severity: warning
+    for: 3m
+    expr: '(avg(sglang_deploy_kv_token_usage_ratio) < 0.70 or (sum(sglang_deploy_queue_requests) == 0 and avg(sglang_deploy_kv_token_usage_ratio) < 0.75)) and sum(sglang_deploy_running_requests) > 0'
+    summary: 'TTS 有运行请求但 KV 占用率早期偏低（队列为空时低于 0.75，队列积压时低于 0.70），疑似上游反压或供料不足早期预警'
   - id: tts_kv_underutilized
     severity: critical
     for: 3m
