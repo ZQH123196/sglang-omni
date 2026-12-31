@@ -1,0 +1,54 @@
+schemaVersion: 1
+project: sglang-omni
+ownerBot: trans_app 负责人
+description: MOSS-TTS Local 推理引擎（TTS 核心算力节点）
+
+scrape:
+  - service: sglang-omni
+    # 云端实例经 deploydeck 隧道只读透出；本地服务直接写 127.0.0.1:<port>/metrics
+    url: http://127.0.0.1:8787/v1/observability/proxy/tts/metrics
+    interval: 10s
+    optional: true   # 仅开机生产期在线，关机时静默不误报宕机
+
+logs:
+  - source: sglang-decode
+    path: /home/zqh/.local/state/deploydeck/cloud-logs/**/sglang-omni-moss-local-out.log
+    format: text_or_jsonl
+
+# 本项目自声明最重要的核心指标（供 obs status 摘要与 Agent 快速巡检直读）
+keyMetrics:
+  - name: sglang_deploy_kv_token_usage_ratio
+    label: 单副本 KV 占用率
+  - name: sglang_deploy_running_requests
+    label: 服务端运行中请求数
+  - name: sglang_deploy_queue_requests
+    label: 服务端队列长度
+  - name: sglang_deploy_decode_throughput_tokens_per_sec
+    label: Decode 生成吞吐(token/s)
+  - name: sglang_deploy_gpu_utilization_ratio
+    label: GPU 利用率
+  - name: sglang_deploy_decode_state_pool_used
+    label: decode-state 池占用
+
+# 本项目自维护的告警红线（直接对齐 docs/deploy/record-standard.md）
+alerts:
+  - id: tts_kv_underutilized
+    severity: critical
+    for: 3m
+    expr: 'avg(sglang_deploy_kv_token_usage_ratio) < 0.50 and sum(sglang_deploy_running_requests) > 0'
+    summary: 'TTS 单副本 KV 占用率持续低于 0.50，疑似上游反压或供料不足'
+  - id: tts_gpu_starved
+    severity: critical
+    for: 3m
+    expr: 'avg(sglang_deploy_gpu_utilization_ratio) < 0.20 and sum(sglang_deploy_running_requests) > 0'
+    summary: 'TTS 机有运行请求但 GPU 利用率持续低于 20%'
+  - id: tts_kv_queue_saturated
+    severity: warning
+    for: 3m
+    expr: 'sum(sglang_deploy_queue_requests) > 0 and max(sglang_deploy_kv_token_usage_ratio) > 0.90'
+    summary: 'TTS 队列持续积压且 KV 超过 90%'
+  - id: tts_decode_pool_exhausting
+    severity: critical
+    for: 1m
+    expr: 'max(sglang_deploy_decode_state_pool_used / sglang_deploy_decode_state_pool_capacity) > 0.90'
+    summary: 'MOSS-TTS decode-state 池占用超 90%，存在耗尽风险'

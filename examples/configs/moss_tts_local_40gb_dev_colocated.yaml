@@ -32,6 +32,7 @@ stages:
     engine:
       max_running_requests: 4
       max_prefill_tokens: 8192
+      enable_metrics: true
   vocoder:
     gpu: 0
     gpu_memory_fraction: 0.09

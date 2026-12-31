@@ -207,4 +207,5 @@ def create_omni_metrics() -> OmniMetrics:
         audio_registry=audio_registry,
     )
     registry.register(metrics)
+    import sglang_omni.deploy_observability.hooks as obs; obs.attach_to_omni_metrics(metrics)
     return metrics

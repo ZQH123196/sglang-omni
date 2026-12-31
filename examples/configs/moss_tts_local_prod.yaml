@@ -19,3 +19,4 @@ stages:
       max_running_requests: 1024
       cuda_graph_max_bs: 1024
       max_prefill_tokens: 32768
+      enable_metrics: true

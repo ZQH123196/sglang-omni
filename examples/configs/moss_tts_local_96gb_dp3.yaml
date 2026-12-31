@@ -41,6 +41,7 @@ stages:
       max_running_requests: 1024
       cuda_graph_max_bs: 1024
       max_prefill_tokens: 16384
+      enable_metrics: true
   vocoder:
     gpu: 0
     gpu_memory_fraction: 0.04

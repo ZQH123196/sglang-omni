@@ -3147,6 +3147,7 @@ class OmniScheduler(Generic[RequestDataT]):
 
     def get_next_batch_to_run(self) -> ScheduleBatch | None:
         """Keep batch ownership in Omni while borrowing native batch selection."""
+        import sglang_omni.deploy_observability.hooks as obs; obs.record_scheduler_sample(self)
         for attempt in range(2 if self.enable_plain_fallback else 1):
             if self.enable_plain_fallback:
                 with self.request_admission_lock:

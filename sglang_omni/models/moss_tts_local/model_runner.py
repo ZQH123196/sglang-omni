@@ -198,6 +198,7 @@ class MossTTSLocalModelRunner(ModelRunner):
         del is_lookahead
         del schedule_batch
         self.write_decode_input_embedding(forward_batch, requests)
+        import sglang_omni.deploy_observability.hooks as obs; obs.record_pool_usage(self)
 
     def post_prefill(
         self,

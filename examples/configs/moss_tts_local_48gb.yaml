@@ -21,3 +21,4 @@ stages:
     engine:
       max_running_requests: 8
       max_prefill_tokens: 16384
+      enable_metrics: true
